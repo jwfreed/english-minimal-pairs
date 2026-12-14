@@ -1206,6 +1206,45 @@ module.exports = (async () => {
 
   // ── explicit recovery of blocked mastery ─────────────────────────────────
 
+  await runTest('blocked promotion survives validation, replacement and L1 changes without a reset', async () => {
+    for (const phase of ['validation', 'replacement', 'rebind', 'placement']) {
+      const raw = '{"rL":3,"bad":0}';
+      const storage = createStorage({ '@mastery_日本語': raw });
+      const harness = createHookHarness();
+      const use = loadHook(storage, harness, {});
+      let category = '日本語';
+      const render = () => use(japanesePairs(), category);
+      let current = await settleAll(harness, render);
+      if (phase === 'rebind') {
+        current.promote('rL');
+        await settleAll(harness, render);
+        category = '中文';
+        await settleAll(harness, render);
+        category = '日本語';
+        current = await settleAll(harness, render);
+      }
+      const plan = await current.prepareRecovery();
+      storage.holdReads = phase === 'validation';
+      storage.holdWrites = phase === 'replacement' || phase === 'placement';
+      const done = current.applyRecovery(plan);
+      await harness.settle();
+      if (phase === 'placement') current.setPlacementLevels({ rL: 2 });
+      else if (phase !== 'rebind') current.promote('rL');
+      current = await settleAll(harness, render);
+      const expected = phase === 'placement' ? 2 : 4;
+      assert.equal(current.mastery.rL, expected, phase);
+      storage.holdReads = storage.holdWrites = false;
+      [...storage.heldReads, ...storage.heldWrites].forEach(release => release());
+      await done;
+      current = await settleAll(harness, render);
+      assert.equal(current.mastery.rL, expected, phase);
+      assert.equal(current.persistence, 'saved');
+      assert.equal(storage.values.get('@mastery_日本語'), JSON.stringify({ rL: expected }), phase);
+      assert.equal(storage.values.get(plan.backupKey), raw);
+      assert.equal(storage.values.has('@mastery_中文'), false);
+    }
+  });
+
   await runTest('mastery recovery backs up the exact bytes, keeps valid levels and session progress, and touches no other category', async () => {
     const raw = '{"rL":3,"bV":9,"wV":"x"}';
     const other = JSON.stringify({ rL: 5 });
@@ -1400,6 +1439,57 @@ module.exports = (async () => {
     assert.strictEqual(result.persistence, 'saved');
     assert.deepStrictEqual(plain(result.mastery), { rL: 4 });
     assert.strictEqual(storage.values.get('@mastery_日本語'), JSON.stringify({ rL: 4 }));
+  });
+
+  await runTest('only matching replacement bytes authorize newer progress after a lost acknowledgement', async () => {
+    for (const unrelated of [false, true]) {
+      const key = '@mastery_日本語';
+      const storage = createStorage({ [key]: '{"rL":3,"bad":0}' });
+      const harness = createHookHarness();
+      const use = loadHook(storage, harness, {});
+      const render = () => use(japanesePairs(), '日本語');
+      let current = await settleAll(harness, render);
+      const plan = await current.prepareRecovery();
+      const write = storage.setItem.bind(storage);
+      storage.setItem = async (k, value) => {
+        current.promote('rL');
+        await write(k, unrelated ? '{"rL":6}' : value);
+        throw new Error('lost ack');
+      };
+      await assert.rejects(current.applyRecovery(plan), /lost ack/);
+      storage.setItem = write;
+      assert.equal(await current.prepareRecovery(), null);
+      current = await settleAll(harness, render);
+      assert.equal(current.mastery.rL, unrelated ? 6 : 4);
+      assert.equal(JSON.parse(storage.values.get(key)).rL, current.mastery.rL);
+      assert.equal(current.persistence, 'saved');
+    }
+  });
+
+  await runTest('readback after rejected recovery cannot acknowledge a placement', async () => {
+    const key = '@mastery_日本語';
+    const storage = createStorage({ [key]: '{"rL":7,"bad":0}' });
+    const harness = createHookHarness();
+    const use = loadHook(storage, harness, {});
+    const render = () => use(japanesePairs(), '日本語');
+    const current = await settleAll(harness, render);
+    const receipt = current.setPlacementLevels({ rL: 2 });
+    let saved = false;
+    receipt.saved.then(result => { saved = result; });
+    const plan = await current.prepareRecovery();
+    const write = storage.setItem.bind(storage);
+    storage.setItem = async (k, value) => {
+      await write(k, value);
+      throw new Error('rejected');
+    };
+    await assert.rejects(current.applyRecovery(plan), /rejected/);
+    await current.prepareRecovery();
+    await settleAll(harness, render);
+    assert.equal(saved, false);
+    storage.setItem = write;
+    await current.retryPendingSave();
+    assert.equal(saved, true);
+    assert.equal(storage.values.get(key), '{"rL":2}');
   });
 
   await runTest('mastery blocked by a failed read is unblocked by recovery once storage is readable', async () => {

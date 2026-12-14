@@ -9,6 +9,12 @@ and attempt history in `@pairProgress_v2`. The writers are
 - A mutation is `pending` from the moment it is made until storage
   acknowledges it. A rejected write is retried twice (0.3 s, 1.5 s), then again
   on every new practice round (mastery) or the next answer (history).
+- The legacy mastery writer, pending targets and revisions live for the app
+  process. Switching learner languages replaces the screens. Returning to a
+  language sees its latest intent even if the old write is still outstanding.
+  A reset or newer placement supersedes an earlier assignment. A placement
+  receipt follows the assignment through subsequent practice until the latest
+  revision is acknowledged.
 - One write at a time per store, always of the latest value: an older value
   never lands after a newer one, one category never overwrites another, and a
   reset is ordered after any write already in flight.
@@ -45,13 +51,17 @@ multi-key transaction, so each step is safe to stop after and safe to repeat.
 3. **Apply.** Only if the record still holds exactly the bytes that were backed
    up, and the backup still matches, is it replaced with its valid entries.
    Attempts recorded while history was blocked are then saved once each;
-   mastery levels reached while blocked are kept.
+   mastery changes made against the same malformed bytes survive language
+   switches. Replacement uses the latest levels after validation. Changes
+   during the write follow through the same queue, including lower placements.
+   A failed read has no trustworthy baseline. Speculative gains from it are
+   discarded on reread, while an explicit full placement can be retained.
 
 | Interruption | Result |
 |---|---|
 | Backup write or verification fails | Recovery stops. The record is unchanged and still blocked. |
 | App terminated after the backup, before the replacement | The record is unchanged and still blocked. Recovering again reuses the same backup. |
-| Replacement write rejected | The record and the backup are unchanged; still blocked. |
+| Replacement write rejected | Still blocked. If the write landed despite rejection, rereading the exact replacement allows newer work to continue. The backup remains intact. |
 | App terminated during the replacement write | The single-key write either happened or did not. The backup holds the original either way. |
 | The record changed after the learner was asked | The replacement is refused; the newer value is kept. |
 | One store recovered, the other failed | Reported as not fully fixed. The recovered store saves normally; the other stays blocked. |

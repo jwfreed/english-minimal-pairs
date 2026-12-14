@@ -121,6 +121,72 @@ async function runTest(name, fn) {
 }
 
 module.exports = (async () => {
+  await runTest('a pending promotion survives replacing the language-keyed subtree', async () => {
+    const storage = createStorage({ '@mastery_日本語': '{"rL":3}' });
+    const write = storage.setItem.bind(storage);
+    storage.setItem = async () => { throw new Error('offline'); };
+    const { useContrastPairs } = loadTsModule(hookPath, new Map(), {
+      '@react-native-async-storage/async-storage': storage,
+    }, { setTimeout: (cb) => setImmediate(cb) });
+    const view = mountStrict(useContrastPairs, { first: '日本語' });
+    await view.mount();
+    await view.act(async () => {
+      view.latest.first.promote('rL');
+    });
+    await view.act(async () => {
+      for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+    });
+    assert.equal(view.latest.first.persistence, 'pending');
+    await view.update({ other: '中文' });
+    assert.deepStrictEqual(plain(view.latest.other.mastery), {});
+    storage.setItem = write;
+    await view.update({ returned: '日本語', results: '日本語' });
+    assert.equal(view.latest.returned.mastery.rL, 4);
+    assert.equal(view.latest.returned.saveNeedsAttention, true);
+    await view.act(() => view.latest.returned.retryPendingSave());
+    assert.equal(view.latest.returned.persistence, 'saved');
+    assert.equal(view.latest.results.mastery.rL, 4);
+    assert.deepStrictEqual(storage.writes, [['@mastery_日本語', '{"rL":4}']]);
+    view.unmount();
+  });
+
+  await runTest('a placement receipt follows the latest revision, never a reset or another placement', async () => {
+    const storage = createStorage({});
+    const view = mountStrict(loadHook(storage), { practice: '日本語' });
+    await view.mount();
+    const write = storage.setItem.bind(storage);
+    let release;
+    storage.setItem = async (k, v) => {
+      await new Promise(resolve => { release = resolve; });
+      await write(k, v);
+    };
+    let first, second, reset;
+    await view.act(() => {
+      const actions = view.latest.practice;
+      first = actions.setPlacementLevels({ rL: 6 });
+      second = actions.setPlacementLevels({ rL: 2 });
+      actions.promote('rL');
+    });
+    assert.equal(await first.saved, false);
+    let acknowledged = false;
+    second.saved.then(saved => { acknowledged = saved; });
+    await view.act(() => release());
+    assert.equal(acknowledged, false);
+    await view.act(() => release());
+    assert.equal(acknowledged, true);
+    assert.equal(storage.values.get('@mastery_日本語'), '{"rL":3}');
+    await view.act(() => {
+      const actions = view.latest.practice;
+      reset = actions.setPlacementLevels({ rL: 5 });
+      void actions.resetMastery();
+      release();
+    });
+    assert.equal(await reset.saved, false);
+    assert.equal(second.isCurrent(), false);
+    assert.equal(storage.values.has('@mastery_日本語'), false);
+    view.unmount();
+  });
+
   await runTest('StrictMode: failed hydration never writes and recovers on the next mutation', async () => {
     const storage = createStorage({
       '@mastery_日本語': JSON.stringify({ rL: 5 }),

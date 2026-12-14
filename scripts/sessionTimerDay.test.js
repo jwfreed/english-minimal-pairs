@@ -237,6 +237,7 @@ module.exports = (async () => {
     await second.unmount();
     await flush();
     assert.deepStrictEqual(env.storage.daily(), { date: '2026-09-29', seconds: 45 });
+    assert.strictEqual(env.storage.cumulative(), 45);
   });
 
   await runTest('crossing local midnight while running starts the new day at zero', async () => {
@@ -265,6 +266,83 @@ module.exports = (async () => {
     await timer.unmount();
     await flush();
     assert.deepStrictEqual(env.storage.daily(), { date: '2026-09-30', seconds: 10 });
+  });
+
+  await runTest('each timer protects its own unknown base and retries without losing elapsed time', async () => {
+    for (const key of ['@sessionTimer', '@sessionTimerCumulative']) {
+      const env = createEnvironment(bangkok(2026, 9, 30, 10));
+      const db = env.storage;
+      db.values.set('@sessionTimer', '{"date":"2026-09-30","seconds":600}');
+      db.values.set('@sessionTimerCumulative', '2400');
+      const read = db.getItem.bind(db);
+      db.getItem = async (k) => {
+        if (k === key) throw new Error('read unavailable');
+        return read(k);
+      };
+      const timer = await mountTimer(env);
+      await timer.tick(5);
+      await timer.appState('inactive');
+      await flush();
+      assert.equal(db.daily().seconds, key === '@sessionTimer' ? 600 : 605, key);
+      assert.equal(db.cumulative(), key === '@sessionTimerCumulative' ? 2400 : 2405, key);
+      db.getItem = read;
+      await timer.appState('background');
+      await timer.unmount();
+      await flush();
+      assert.equal(db.daily().seconds, 605);
+      assert.equal(db.cumulative(), 2405);
+    }
+  });
+
+  await runTest('an outstanding cumulative read cannot authorize a write or hold the daily clock', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 30, 10));
+    const db = env.storage;
+    db.values.set('@sessionTimer', '{"date":"2026-09-30","seconds":600}');
+    db.values.set('@sessionTimerCumulative', '2400');
+    let release;
+    const read = db.getItem.bind(db);
+    db.getItem = async (key) => {
+      const value = await read(key);
+      if (key === '@sessionTimerCumulative') await new Promise(r => { release = r; });
+      return value;
+    };
+    const timer = await mountTimer(env);
+    await timer.tick(5);
+    await timer.appState('inactive');
+    await timer.unmount();
+    await flush();
+    assert.equal(db.daily().seconds, 605);
+    assert.equal(db.cumulative(), 2400);
+    release();
+    await flush();
+    assert.equal(db.cumulative(), 2405);
+  });
+
+  await runTest('a rejected timer write retries the absolute target even if it landed', async () => {
+    for (const rejected of ['@sessionTimer', '@sessionTimerCumulative']) {
+      for (const committed of [false, true]) {
+        const env = createEnvironment(bangkok(2026, 9, 30, 10));
+        const db = env.storage;
+        const write = db.setItem.bind(db);
+        let failures = 0;
+        db.setItem = async (key, value) => {
+          if (key === rejected && !failures++) {
+            if (committed) await write(key, value);
+            throw new Error('rejected');
+          }
+          await write(key, value);
+        };
+        const timer = await mountTimer(env);
+        await timer.tick(5);
+        await timer.appState('inactive');
+        await timer.appState('background');
+        await timer.unmount();
+        await flush();
+        assert.equal(db.daily().seconds, 5);
+        assert.equal(db.cumulative(), 5);
+        assert.equal(failures, 2);
+      }
+    }
   });
 
   await runTest('a stored total for today is continued, not reset, after restart', async () => {

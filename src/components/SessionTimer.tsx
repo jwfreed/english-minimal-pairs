@@ -30,12 +30,51 @@ const DAILY_GOAL_MINUTES = 15;
 const IDLE_TIMEOUT_SEC = 120; // 2 minutes
 const IDLE_TIMEOUT_MS = IDLE_TIMEOUT_SEC * 1000;
 
-/**
- * The most recent daily total this process wrote. A remount reads storage
- * before a just-unmounted timer's write may have landed; taking the larger
- * value keeps the day's total from moving backward.
- */
-let latestPersistedDay: { day: string; seconds: number } | null = null;
+// One process-local target per timer. A remount can add time while an older
+// snapshot is saving. Never infer a zero base from a rejection or recompute a
+// delta from a write that might have committed before rejecting.
+function timerCounter(key: string) {
+  let queue = Promise.resolve();
+  let day = '';
+  let acknowledged: number | undefined;
+  let total = 0;
+
+  function sync(forDay: string, delta: number, save: boolean) {
+    if (day !== forDay) {
+      day = forDay;
+      acknowledged = undefined;
+      total = 0;
+    }
+    total += delta;
+    queue = queue.then(async () => {
+      if (day !== forDay) return;
+      if (acknowledged === undefined) {
+        const raw = await AsyncStorage.getItem(key);
+        if (day !== forDay) return;
+        acknowledged = forDay
+          ? parseStoredSessionTimerSeconds(raw, forDay)
+          : parseStoredCumulativeTimerSeconds(raw);
+        total += acknowledged;
+      }
+      if (!save || total === acknowledged) return;
+      const target = total;
+      await AsyncStorage.setItem(
+        key,
+        forDay
+          ? serializeSessionTimerSeconds(forDay, target)
+          : serializeCumulativeTimerSeconds(target)
+      );
+      if (day === forDay) acknowledged = target;
+    }).catch(() => {
+      // The next lifecycle event retries this key with its entire target.
+    });
+    return queue;
+  }
+  return { sync, seconds: (forDay: string) => day === forDay ? total : 0 };
+}
+
+const daily = timerCounter(SESSION_TIMER_STORAGE_KEY);
+const cumulative = timerCounter(SESSION_TIMER_CUMULATIVE_STORAGE_KEY);
 
 function formatTime(seconds: number): string {
   const m = Math.floor(seconds / 60);
@@ -77,17 +116,14 @@ export default function SessionTimer({
   const styles = useAppStyles();
   const reduceMotion = useReducedMotion();
 
-  const [elapsedToday, setElapsedToday] = useState(0);
-  // Today's practice seconds: the persisted base for the current local day,
-  // plus completed counting windows this mount, plus the open window.
+  const [elapsedToday, setElapsedToday] = useState(() => daily.seconds(localDayKey(new Date())));
+  // Display the process total plus only this mount’s uncontributed time.
   const dayRef = useRef(localDayKey(new Date()));
-  const savedBaseRef = useRef(0);
   const accumulatedRef = useRef(0);
   const sessionStartRef = useRef(Date.now());
   const lastActivityRef = useRef(Date.now());
   const pausedRef = useRef(false);
-  const cumulativeBaseRef = useRef(0);
-  const lastPersistedTodayRef = useRef(0);
+  const contributedRef = useRef(0);
 
   // A counting window stays active until IDLE_TIMEOUT after the last activity
   // — exactly what the display counts — so pausing never takes time back.
@@ -99,7 +135,7 @@ export default function SessionTimer({
 
   const todayTotal = useCallback(
     (now: number) =>
-      savedBaseRef.current + accumulatedRef.current + openWindowSec(now),
+      daily.seconds(dayRef.current) + accumulatedRef.current + openWindowSec(now) - contributedRef.current,
     [openWindowSec]
   );
 
@@ -111,31 +147,13 @@ export default function SessionTimer({
     [openWindowSec]
   );
 
-  const persistDay = useCallback(async (day: string, total: number) => {
-    // Within one day the recorded total never decreases.
-    const seconds = Math.max(
-      total,
-      latestPersistedDay?.day === day ? latestPersistedDay.seconds : 0
-    );
-    latestPersistedDay = { day, seconds };
-    const delta = seconds - lastPersistedTodayRef.current;
-    lastPersistedTodayRef.current = seconds;
-    try {
-      await AsyncStorage.setItem(
-        SESSION_TIMER_STORAGE_KEY,
-        serializeSessionTimerSeconds(day, seconds)
-      );
-      if (delta > 0) {
-        cumulativeBaseRef.current += delta;
-        await AsyncStorage.setItem(
-          SESSION_TIMER_CUMULATIVE_STORAGE_KEY,
-          serializeCumulativeTimerSeconds(cumulativeBaseRef.current)
-        );
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
+  const persistDay = useCallback((now: number) => {
+    const elapsed = accumulatedRef.current + openWindowSec(now);
+    const delta = Math.max(0, elapsed - contributedRef.current);
+    contributedRef.current += delta;
+    void daily.sync(dayRef.current, delta, true);
+    void cumulative.sync('', delta, true);
+  }, [openWindowSec]);
 
   /** Applies idle pausing and local-midnight rollover as of `now`. */
   const settle = useCallback(
@@ -146,15 +164,14 @@ export default function SessionTimer({
       const day = localDayKey(new Date(now));
       if (day !== dayRef.current) {
         // Close out the previous day, then start the new day from zero.
-        void persistDay(dayRef.current, todayTotal(now));
+        persistDay(now);
         dayRef.current = day;
-        savedBaseRef.current = 0;
         accumulatedRef.current = 0;
-        lastPersistedTodayRef.current = 0;
+        contributedRef.current = 0;
         sessionStartRef.current = now;
       }
     },
-    [pauseAt, persistDay, todayTotal]
+    [pauseAt, persistDay]
   );
 
   // Expose poke() so the parent can signal activity
@@ -173,31 +190,15 @@ export default function SessionTimer({
     if (timerRef) timerRef.current = { poke };
   }, [timerRef, poke]);
 
-  // Load persisted time for today on mount
+  // A delayed cumulative read must never hold up the daily clock.
   useEffect(() => {
+    let mounted = true;
     const day = dayRef.current;
-    (async () => {
-      try {
-        const stored = parseStoredSessionTimerSeconds(
-          await AsyncStorage.getItem(SESSION_TIMER_STORAGE_KEY),
-          day
-        );
-        // A write from a just-unmounted timer may not have landed yet.
-        const todaySeconds = Math.max(
-          stored,
-          latestPersistedDay?.day === day ? latestPersistedDay.seconds : 0
-        );
-        cumulativeBaseRef.current = parseStoredCumulativeTimerSeconds(
-          await AsyncStorage.getItem(SESSION_TIMER_CUMULATIVE_STORAGE_KEY)
-        );
-        if (dayRef.current !== day) return;
-        savedBaseRef.current = todaySeconds;
-        lastPersistedTodayRef.current = todaySeconds;
-        setElapsedToday(todayTotal(Date.now()));
-      } catch {
-        // ignore
-      }
-    })();
+    void daily.sync(day, 0, false).then(() => {
+      if (mounted && dayRef.current === day) setElapsedToday(todayTotal(Date.now()));
+    });
+    void cumulative.sync('', 0, false);
+    return () => { mounted = false; };
   }, [todayTotal]);
 
   // Tick every second, respecting the idle timeout and local midnight
@@ -211,11 +212,11 @@ export default function SessionTimer({
   }, [settle, todayTotal]);
 
   // Persist helper
-  const persist = useCallback(async () => {
+  const persist = useCallback(() => {
     const now = Date.now();
     settle(now);
-    await persistDay(dayRef.current, todayTotal(now));
-  }, [persistDay, settle, todayTotal]);
+    persistDay(now);
+  }, [persistDay, settle]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state: AppStateStatus) => {

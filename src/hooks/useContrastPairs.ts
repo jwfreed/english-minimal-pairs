@@ -277,7 +277,10 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
   useEffect(() => {
     let cancelled = false;
     // Reset to loading state so the UI doesn't render stale data
-    setState(hydrated(storageKey, 'loading'));
+    const provisional = stablePathEnabled
+      ? undefined
+      : placements.get(storageKey)?.waiting;
+    setState(hydrated(storageKey, 'loading', provisional));
     // Only a state still awaiting this read may adopt it; a reset or a newer
     // refresh supersedes it.
     const settle = (next: MasteryState) =>
@@ -697,7 +700,7 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
   const persistence: MasteryPersistence =
     state.key === storageKey && state.hydration === 'failed'
       ? 'blocked'
-      : unsaved.any || stableSaveFailed
+      : unsaved.any || stableSaveFailed || placements.get(storageKey)?.waiting
       ? 'pending'
       : 'saved';
 

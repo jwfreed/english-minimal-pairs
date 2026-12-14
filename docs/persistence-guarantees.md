@@ -24,6 +24,25 @@ and attempt history in `@pairProgress_v2`. The writers are
 - A stored value that is not entirely valid is never rewritten. Its valid
   entries stay readable and saving is `blocked`.
 
+## Placement and entry
+
+A completed assessment retires the old prompt and the replaced language's
+speed and streak state. Ordinary focus and Skip keep the run. While the
+initial mastery read is unsettled, the screen waits up to three seconds,
+then offers practice with the blocked notice. This changes only the UI.
+The read remains active and no mastery write is authorized by elapsed time.
+
+Practice can open in memory before a placement is saved. The category marker
+follows an acknowledged assignment or a later acknowledged practice update
+from it. A failed marker is retried on focus or Play without replaying levels.
+If the process stops between the two writes, placement can appear again.
+Skip writes only the marker and keeps the stored levels.
+
+The legacy grant is serialized with marker changes. An interrupted upgrade
+with an existing supported marker finishes its sentinel without granting
+another language. A Settings retake protects the sentinel before removing
+the category marker and reports success only after removal.
+
 ## What is not guaranteed
 
 Unsaved work is held in process memory only. There is no durable journal.

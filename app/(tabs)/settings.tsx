@@ -2,7 +2,7 @@
 // -----------------------------------------------------------------------------
 // Settings screen for app configuration
 // -----------------------------------------------------------------------------
-import React, { useState, useMemo, useCallback, useEffect } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -13,6 +13,8 @@ import {
   Alert,
   useWindowDimensions,
 } from 'react-native';
+import { useNavigation } from 'expo-router';
+import { retakePlacement } from '@/src/hooks/usePracticeEntryState';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import AnimatedToggle from '@/src/components/ui/AnimatedToggle';
@@ -27,9 +29,7 @@ import { minimalPairs } from '@/src/constants/minimalPairs';
 import { useHaptics } from '@/src/hooks/useHaptics';
 import { ContrastKnowledgeInspectionSection } from '@/src/dev/ContrastKnowledgeInspectionSection';
 import {
-  PLACEMENT_LEGACY_MIGRATION_KEY,
   buildPlacementStorageKey,
-  serializePlacementDone,
   shouldShowPlacementTestForCategory,
 } from '@/src/domain/masteryPersistence';
 
@@ -62,14 +62,31 @@ export default function SettingsScreen() {
   // Track whether placement is done for the currently selected category.
   const currentCatKey = minimalPairs[categoryIndex].category;
   const [placementDone, setPlacementDone] = useState(false);
+  const navigation = useNavigation();
+  const revision = useRef<symbol | null>(null);
+  const resetting = useRef(false);
   useEffect(() => {
-    const perCatKey = buildPlacementStorageKey(currentCatKey);
-    AsyncStorage.getItem(perCatKey)
-      .then((catVal) => {
-        setPlacementDone(!shouldShowPlacementTestForCategory(catVal));
-      })
-      .catch(() => {});
-  }, [currentCatKey]);
+    if (!isCategoryResolved) return;
+    const refresh = () => {
+      if (resetting.current) return;
+      const read = Symbol();
+      revision.current = read;
+      AsyncStorage.getItem(buildPlacementStorageKey(currentCatKey))
+        .then((value) => {
+          if (read === revision.current) {
+            setPlacementDone(!shouldShowPlacementTestForCategory(value));
+          }
+        })
+        .catch(() => {});
+    };
+    refresh();
+    const unsubscribe = navigation.addListener('focus', refresh);
+    return () => {
+      revision.current = null;
+      resetting.current = false;
+      unsubscribe();
+    };
+  }, [currentCatKey, isCategoryResolved, navigation]);
 
   const toggleSection = useCallback((section: string) => {
     triggerHaptic('light');
@@ -92,18 +109,24 @@ export default function SettingsScreen() {
   }, [useEnglishUI, setUseEnglishUI, triggerHaptic]);
 
   const handleRetakePlacement = useCallback(async () => {
+    if (!isCategoryResolved || resetting.current) return;
+    resetting.current = true;
+    const request = Symbol();
+    revision.current = request;
     triggerHaptic('selection');
-    const perCatKey = buildPlacementStorageKey(currentCatKey);
-    await AsyncStorage.removeItem(perCatKey).catch(() => {});
-    // Write the migration sentinel so the legacy key cannot silently re-seed
-    // this category when the user navigates to the Practice tab.
-    await AsyncStorage.setItem(PLACEMENT_LEGACY_MIGRATION_KEY, serializePlacementDone()).catch(() => {});
-    setPlacementDone(false);
-    Alert.alert(
-      translate(tKeys.placementTest),
-      translate(tKeys.placementResetConfirm),
-    );
-  }, [triggerHaptic, translate, currentCatKey]);
+    try {
+      await retakePlacement(currentCatKey);
+      if (request !== revision.current) return;
+      setPlacementDone(false);
+      Alert.alert(translate(tKeys.placementTest), translate(tKeys.placementResetConfirm));
+    } catch {
+      if (request === revision.current) {
+        Alert.alert(translate(tKeys.placementTest), translate(tKeys.placementResetFailed));
+      }
+    } finally {
+      if (request === revision.current) resetting.current = false;
+    }
+  }, [triggerHaptic, translate, currentCatKey, isCategoryResolved]);
 
   return (
     <ScrollView

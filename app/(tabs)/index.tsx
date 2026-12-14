@@ -49,6 +49,9 @@ export default function HomeScreen() {
     showPlacement,
     completeOnboarding,
     completePlacement,
+    isCurrentPlacement,
+    entrySaveFailed,
+    retryEntrySave,
     skipPlacement,
     refreshEntryState,
     isLoading: isEntryLoading,
@@ -121,10 +124,12 @@ export default function HomeScreen() {
 
   const handlePlacementComplete = useCallback(
     async (levels: Record<string, number>) => {
-      setPlacementLevels(levels);
-      await completePlacement();
+      if (!isCurrentPlacement()) return;
+      const assignment = setPlacementLevels(levels);
+      if (assignment) await completePlacement(assignment);
+      else await completePlacement();
     },
-    [completePlacement, setPlacementLevels]
+    [completePlacement, isCurrentPlacement, setPlacementLevels]
   );
 
   const handleContrastDetailPairSelect = useCallback(
@@ -143,7 +148,7 @@ export default function HomeScreen() {
   }
 
   // Show PlacementTest if the user hasn't completed it yet.
-  if (!isCategoryResolved || isEntryLoading) {
+  if (!isCategoryResolved || isEntryLoading || (!showOnboarding && isLoading)) {
     return (
       <View style={[styles.container, { justifyContent: 'center' }]}>
         <Text style={{ color: theme.textSecondary }}>
@@ -182,9 +187,9 @@ export default function HomeScreen() {
         highlightProgress={feedback === 'correct'}
       />
 
-      {progressSaveProblem && (
+      {(progressSaveProblem || entrySaveFailed) && (
         <ProgressNotSavedNotice
-          state={progressSaveProblem}
+          state={progressSaveProblem ?? 'failing'}
           onRecover={recoverProgress}
           style={styles.contrastInstruction}
         />
@@ -230,7 +235,10 @@ export default function HomeScreen() {
 
         <ListenControls
           label={playAudioText}
-          onPlay={handlePlay}
+          onPlay={() => {
+            retryEntrySave?.();
+            return handlePlay();
+          }}
           disabled={!audioModeReady || isPromptPlaybackActive || isSpeaking}
           isPlaying={isPromptPlaybackActive || isSpeaking}
           styles={styles}

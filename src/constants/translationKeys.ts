@@ -44,6 +44,7 @@ export const tKeys = {
   correct: 'correct',
   incorrect: 'incorrect',
   placementTest: 'placementTest',
+  placementResetFailed: 'placementResetFailed',
   placementResetConfirm: 'placementResetConfirm',
   retakePlacement: 'retakePlacement',
   skip: 'skip',

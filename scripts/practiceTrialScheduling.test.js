@@ -498,6 +498,19 @@ module.exports = (async () => {
     assert.strictEqual(scenario.current.playbackStatus, 'awaiting-answer');
   });
 
+  await runTest('completed placement retires a scheduled prompt before deferred submission', async () => {
+    const scenario = createPracticeTrialSchedulingHarness(fixture);
+    scenario.render();
+    await scenario.current.handlePlay();
+    assert.ok(scenario.events.some(event => event.type === 'pair-presented'));
+    assert.equal(scenario.audioRequestCount, 0);
+    scenario.current.setPlacementLevels({ rL: 2 });
+    scenario.render();
+    assert.equal(scenario.audioRequestCount, 0);
+    assert.equal(scenario.current.playbackStatus, 'idle');
+    assert.equal(scenario.current.canAnswer, false);
+  });
+
   await runTest('an eligible deferred prompt survives a transient rendered mismatch', async () => {
     const scenario = createPracticeTrialSchedulingHarness(fixture);
     scenario.render();

@@ -803,6 +803,89 @@ section 17's Results log above.)_
 
 ---
 
+## 19. iPhone persistence and placement verification
+
+Use this supplement for the remediation reviewed at `9c22158`. Also run the
+existing cross-platform release checks below. Record tester, device, iOS,
+UI language, learner language (L1), commit, EAS build ID, installed version
+and build number with each run. Mark untested cases as pending. Record
+screen or external audio only with consent and redact personal information.
+
+**Protect learner data.** Use a separate test iPhone with only synthetic
+progress. The bundle identifier is shared with the live app. A different
+Apple ID or language alone does not isolate local data. Never install over
+Jon's personal progress, clear his data, fill the phone or interrupt a
+personal session. Use a second disposable device for upgrade testing if
+necessary.
+
+### Build selection
+
+From a clean integrated main checkout, after owner approval, use
+`eas build --platform ios --profile production` for the store-signed
+candidate. The production profile selects the latest iOS image and increments
+the remote build number. Record the actual value from EAS. No automatic
+submission. TestFlight installation requires a separately approved upload.
+For direct testing on a registered iPhone without store submission, use
+`eas build --platform ios --profile preview` after separate build approval.
+Preview uses internal distribution and does not explicitly select the
+production image or auto-increment. Check the signing profile includes the
+device. Repeat final gates on the actual candidate.
+
+Expected marketing version is 1.2.3 with the Ember icon. Both native folders
+are ignored. With no native project in the uploaded archive, EAS generates
+the iOS project from Expo configuration and plugins. The older local 1.2.1
+workspace is insufficient evidence of release identity. Verify generation,
+the speech patch and build provenance in the candidate logs. See Expo's
+[native generation](https://docs.expo.dev/workflow/continuous-native-generation/),
+[versioning](https://docs.expo.dev/build-reference/app-versions/) and
+[internal distribution](https://docs.expo.dev/build/internal-distribution/) guidance.
+
+### Device runs
+
+Use the app switcher and swipe the app away for force-quit. Relaunch from
+the icon. **Dev** requires developer help or controlled instrumentation.
+Network disconnection cannot simulate local storage failure.
+
+| Test | Preconditions | Actions | Expected | Failure indicators | Evidence |
+|---|---|---|---|---|---|
+| 1. Placement and quit | Fresh profile, choose Japanese | Complete all ten questions, note first level, immediately force-quit and relaunch. Repeat after saves settle. | A saved result reopens with assigned levels. An interrupted save may offer assessment again. Skip keeps persisted levels. | Completed marker with stale assignment, missing acknowledged levels, permanent loading | Video across relaunch, levels and markers if instrumented |
+| 2. Retake and quit | Completed assessment | In Settings tap retake twice quickly. After confirmation force-quit before visiting Practice. Relaunch and Skip. | One confirmation, placement opens again, Skip keeps levels. | Duplicate alert, silent exemption, levels cleared | Alert and both screens |
+| 3. Upgrade | Separate phone with compatible prior signed build, synthetic history, level 7, two L1s and timer values | Record values, install candidate over it without uninstalling, inspect Practice and Results in each L1, relaunch | Existing markers and levels including 7 persist, totals do not regress on the same day | Fresh start, wrong language, lost history or lower totals | Before/after build IDs, inventory, rows and totals. Dev can seed a legacy-only grant to check only one L1 inherits it. |
+| 4. Spoken retake | Practice showing wrong feedback or an 8/9 fast run | Request retake, play every question and answer, then try tapping before and after new playback | No old feedback, old progress or celebration. New controls enable after completion only. One answer counts once. | Stale prompt, early answer or immediate promotion from old run | Video, pair and level before/after, attempt count |
+| 5. Timer interruptions | Note today and cumulative time, stay on same day | Practice 20 s, take a call or lock for 30 s, resume 10 s, switch tabs and relaunch. Also idle over 120 s. | About 30 active seconds added once to both counters, allowing transition seconds. Idle stops at 120 s. New local day resets daily only. | Background counted, double addition, regression or stale day | Wall clock, timer screenshots, Dev reads exact counters and tests midnight with controlled clock |
+| 6. Rapid L1 switches | Different Japanese and Mandarin levels | Earn a promotion and immediately switch A → B → A. Play again and restart after saving. Dev repeats with held and rejected writes. | Gain stays on A, B unchanged, pending gain retries. | Rollback, cross-language write or rejection reported saved | Video, levels, Dev write sequence by key |
+| 7. VoiceOver · Dev | Enable VoiceOver. Inject rejected saves, malformed data and retake removal failure separately. | Listen for notice, navigate to recovery, cancel then confirm, try retake while removal fails, restore writes and retry | Notice announced on state change, recovery operable, retry alert understandable, success only after removal | Silent notice, focus trap, false success, notice clears prematurely | VoiceOver recording, focus order, alert text, fault log |
+| 8. Audio routes | Available speaker, headphones and alternate voice | Play in silent mode, connect and disconnect headphones mid-word, interrupt, replay rapidly, compare words and switch tabs. Try an unavailable voice and refresh. | Intended audible playback, recovery or explained retry, no stale completion. One answer per completed prompt. | Silence with enabled answers, overlap, stuck controls or repeated invalid voice | External audio, route, voice IDs and timestamps. Dev injects unavailable voice if needed. |
+| 9. Native false save · Dev | Synthetic file-backed history over 1 KB with 30 rows, known marker and mastery bytes, instrumented native write rejection | Reject the next file write while adding row 31. Compare promise, cached read, UI and durable file before retry. Kill and cold-start. Repeat with small mastery and marker writes and a stop between them. | A cached 31 alone cannot establish durability. A failed save stays unsaved until acknowledged. No assessed marker ahead of durable or recoverable levels. | **Stop release** if UI reports saved but cold disk has 30, or marker survives without assignment. Check duplicates after retry. | Redacted key, file hashes, row counts, native error and acknowledgement timeline, cold-launch read |
+| 10. Identity | EAS build record and installed app | Compare installation details and home icon against EAS and tracked icon. Dev verifies embedded bundle metadata if hidden. | 1.2.3, exact remote build number for that artifact, Ember icon, com.jfreed.englishminimalpairs | 1.2.1, wrong build, old icon or bundle | Build URL, installed metadata and icon screenshot |
+| 11. Rollout · Dev | Exact candidate SHA and build provenance | Inspect src/config/featureFlags.ts and verify effective flags in the packaged app or controlled diagnostics | Mastery disabled, suggestions false, legacy authority intact | Any different flag, stable authority or migration write | SHA, build ID, effective flag trace. Absence of a UI element alone is insufficient. |
+
+### Placement retake alert review
+
+Source key `placementResetFailed`. The meaning column uses the English
+source for every row. This is an automated language and layout risk review.
+No native-speaker sign-off was supplied. Check actual rendering and spoken
+output with speakers before recording approval. No obvious reversal of
+meaning was found.
+
+| UI language | Current string | Intended English meaning | Review focus | Native verification |
+|---|---|---|---|---|
+| English | Could not reset the placement test. Please try again. | Could not reset the placement test. Please try again. | Source wording | Pending |
+| Japanese | レベルテストをリセットできませんでした。もう一度お試しください。 | Could not reset the placement test. Please try again. | Check loanword for reset | Pending |
+| Mandarin (Simplified Chinese) | 无法重置水平测试。请重试。 | Could not reset the placement test. Please try again. | Check term for placement test | Pending |
+| Thai | รีเซ็ตแบบทดสอบจัดระดับไม่สำเร็จ โปรดลองอีกครั้ง | Could not reset the placement test. Please try again. | Check spacing and line breaks | Pending |
+| Spanish | No se pudo reiniciar la prueba de nivel. Vuelve a intentarlo. | Could not reset the placement test. Please try again. | Reiniciar may suggest restarting immediately | Pending |
+| Arabic | تعذّرت إعادة ضبط اختبار تحديد المستوى. حاول مرة أخرى. | Could not reset the placement test. Please try again. | Check RTL and technical term | Pending |
+| Russian | Не удалось сбросить тест на уровень. Попробуйте ещё раз. | Could not reset the placement test. Please try again. | Check naturalness of тест на уровень | Pending |
+| Korean | 배치 테스트를 초기화하지 못했습니다. 다시 시도해 주세요. | Could not reset the placement test. Please try again. | Confirm 배치 테스트 in this learning context | Pending |
+| Hindi / Urdu | प्लेसमेंट टेस्ट रीसेट नहीं हो सका। फिर से कोशिश करें।/پلیسمنٹ ٹیسٹ ری سیٹ نہیں ہو سکا۔ دوبارہ کوشش کریں۔ | Could not reset the placement test. Please try again. | Check both scripts separately, slash spacing, RTL ordering and VoiceOver | Pending |
+| Portuguese | Não foi possível reiniciar o teste de nível. Tente novamente. | Could not reset the placement test. Please try again. | Check regional preference for reiniciar | Pending |
+| Vietnamese | Không thể đặt lại bài kiểm tra xếp lớp. Vui lòng thử lại. | Could not reset the placement test. Please try again. | Check đặt lại for resetting a test | Pending |
+| Turkish | Seviye testi sıfırlanamadı. Lütfen tekrar deneyin. | Could not reset the placement test. Please try again. | Check sıfırlama vs retaking | Pending |
+| Persian | بازنشانی آزمون تعیین سطح انجام نشد. لطفاً دوباره تلاش کنید. | Could not reset the placement test. Please try again. | Check RTL and terminology | Pending |
+| Cantonese (Traditional Chinese) | 未能重設程度測試，請再試一次。 | Could not reset the placement test. Please try again. | Check written register and 程度測試 | Pending |
+| Indonesian | Tes penempatan tidak dapat diatur ulang. Silakan coba lagi. | Could not reset the placement test. Please try again. | Check local use of reset loanword | Pending |
+
 ## Failure Log
 
 Record any failures below. Do not ship if any item marked Critical is failing.

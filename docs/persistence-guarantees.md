@@ -90,3 +90,43 @@ corruption gets a new backup key. There is no in-app way to restore from a
 backup; it exists so the original can be retrieved by support or a later
 release. Recovery applies to the active (legacy) scheme only and to the
 current category's mastery; it does not touch other categories.
+
+## Independent review dispositions · 15 December 2026
+
+The reviewed remediation at `9c22158` covers timer persistence (#3), live
+mastery and recovery (#2, #4), and placement isolation and entry (#1, #5,
+#8). The owner accepted the bounded implementation. Keep the current
+architecture and Decision 011 gate.
+
+- **F1 is mandatory before any mastery rollout.** Keep
+  `CONTRAST_MASTERY_ROLLOUT_STATE` disabled. Before enabling any further
+  stage, demonstrate that an assessed placement marker cannot precede
+  durable or recoverable mastery on the rollout-enabled path too. Require
+  tests for held and rejected writes, partial compatibility writes, restart,
+  superseding placement and reset. A completed queue alone proves nothing
+  about the specific assignment. The current legacy receipt does not
+  establish this guarantee on the stable path. Existing operational evidence
+  and human approval requirements still apply.
+- **F2 is deferred.** Automatic retry after a failed initial read is
+  optional. Continue treating an unreadable baseline as unknown.
+- **F3 is unchanged.** Keep the existing legacy sentinel protocol, including
+  the single grant and sentinel protection before retake removal.
+
+### Deferred engineering findings
+
+These eight items remain outside the merged work. The IDs follow the
+independent engineering review at `fb162d9`.
+
+| ID | Open question or follow-up |
+|---|---|
+| #6 | Review the both/boss IPA exception in four inventories under dataset change control. |
+| #7 | Reproduce stale live history after a held load or recovery without another answer. Compare display and durable rows. |
+| #9 | Reconcile historical alias keys with the rows shown in Results. |
+| #10 | Verify invalid or unavailable voice reuse and rejected native speech requests on hardware. |
+| #11 | Retain approved manual-pair progression. Any restriction needs a learning-policy decision. |
+| #12 | Review Russian hZero feedback that presents absence as a heard sound. |
+| #13 | Retain borrowing behavior. A first audible example below the displayed tier was not established as a scheduling defect. |
+| #14 | Measure unused icon font cost before considering import changes. |
+
+See the [iPhone verification checklist](manual-smoke-test.md#19-iphone-persistence-and-placement-verification)
+for release evidence, including the native cache versus disk test.

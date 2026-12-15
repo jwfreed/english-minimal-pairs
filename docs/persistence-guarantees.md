@@ -9,6 +9,12 @@ and attempt history in `@pairProgress_v2`. The writers are
 - A mutation is `pending` from the moment it is made until storage
   acknowledges it. A rejected write is retried twice (0.3 s, 1.5 s), then again
   on every new practice round (mastery) or the next answer (history).
+- The legacy mastery writer, pending targets and revisions live for the app
+  process. Switching learner languages replaces the screens. Returning to a
+  language sees its latest intent even if the old write is still outstanding.
+  A reset or newer placement supersedes an earlier assignment. A placement
+  receipt follows the assignment through subsequent practice until the latest
+  revision is acknowledged.
 - One write at a time per store, always of the latest value: an older value
   never lands after a newer one, one category never overwrites another, and a
   reset is ordered after any write already in flight.
@@ -17,6 +23,25 @@ and attempt history in `@pairProgress_v2`. The writers are
   not append the attempts again. Attempts are never compared by value.
 - A stored value that is not entirely valid is never rewritten. Its valid
   entries stay readable and saving is `blocked`.
+
+## Placement and entry
+
+A completed assessment retires the old prompt and the replaced language's
+speed and streak state. Ordinary focus and Skip keep the run. While the
+initial mastery read is unsettled, the screen waits up to three seconds,
+then offers practice with the blocked notice. This changes only the UI.
+The read remains active and no mastery write is authorized by elapsed time.
+
+Practice can open in memory before a placement is saved. The category marker
+follows an acknowledged assignment or a later acknowledged practice update
+from it. A failed marker is retried on focus or Play without replaying levels.
+If the process stops between the two writes, placement can appear again.
+Skip writes only the marker and keeps the stored levels.
+
+The legacy grant is serialized with marker changes. An interrupted upgrade
+with an existing supported marker finishes its sentinel without granting
+another language. A Settings retake protects the sentinel before removing
+the category marker and reports success only after removal.
 
 ## What is not guaranteed
 
@@ -45,13 +70,17 @@ multi-key transaction, so each step is safe to stop after and safe to repeat.
 3. **Apply.** Only if the record still holds exactly the bytes that were backed
    up, and the backup still matches, is it replaced with its valid entries.
    Attempts recorded while history was blocked are then saved once each;
-   mastery levels reached while blocked are kept.
+   mastery changes made against the same malformed bytes survive language
+   switches. Replacement uses the latest levels after validation. Changes
+   during the write follow through the same queue, including lower placements.
+   A failed read has no trustworthy baseline. Speculative gains from it are
+   discarded on reread, while an explicit full placement can be retained.
 
 | Interruption | Result |
 |---|---|
 | Backup write or verification fails | Recovery stops. The record is unchanged and still blocked. |
 | App terminated after the backup, before the replacement | The record is unchanged and still blocked. Recovering again reuses the same backup. |
-| Replacement write rejected | The record and the backup are unchanged; still blocked. |
+| Replacement write rejected | Still blocked. If the write landed despite rejection, rereading the exact replacement allows newer work to continue. The backup remains intact. |
 | App terminated during the replacement write | The single-key write either happened or did not. The backup holds the original either way. |
 | The record changed after the learner was asked | The replacement is refused; the newer value is kept. |
 | One store recovered, the other failed | Reported as not fully fixed. The recovered store saves normally; the other stays blocked. |

@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useCallback, useEffect, useState } from 'react';
 
+import { minimalPairs } from '@/src/constants/minimalPairs';
 import {
   PLACEMENT_DONE_KEY,
   PLACEMENT_LEGACY_MIGRATION_KEY,
@@ -24,111 +25,225 @@ interface PracticeEntryState {
   showPlacement: boolean;
 }
 
-export async function initializePracticeEntryState(
+// Reads that decide who receives the old global grant must run inside the
+// same queue as marker writes and retakes. A failed operation never poisons it.
+let tail = Promise.resolve();
+function ordered<T>(work: () => Promise<T>): Promise<T> {
+  const result = tail.then(work);
+  tail = result.then(
+    () => {},
+    () => {}
+  );
+  return result;
+}
+
+export function initializePracticeEntryState(
   categoryKey: string,
   storage: EntryStorage = AsyncStorage
 ): Promise<PracticeEntryState> {
-  const perCategoryKey = buildPlacementStorageKey(categoryKey);
-  const [categoryRaw, legacyRaw, sentinelRaw, onboardingRaw] =
-    await Promise.all([
-      storage.getItem(perCategoryKey),
-      storage.getItem(PLACEMENT_DONE_KEY),
-      storage.getItem(PLACEMENT_LEGACY_MIGRATION_KEY),
-      storage.getItem(ONBOARDING_SEEN_KEY),
-    ]);
-  const decision = resolvePlacementStateForCategory({
-    categoryRaw,
-    legacyRaw,
-    sentinelRaw,
+  return ordered(async () => {
+    const key = buildPlacementStorageKey(categoryKey);
+    const [categoryRaw, legacyRaw, sentinelRaw, onboardingRaw] =
+      await Promise.all([
+        storage.getItem(key),
+        storage.getItem(PLACEMENT_DONE_KEY),
+        storage.getItem(PLACEMENT_LEGACY_MIGRATION_KEY),
+        storage.getItem(ONBOARDING_SEEN_KEY),
+      ]);
+    const decision = resolvePlacementStateForCategory({
+      categoryRaw,
+      legacyRaw,
+      sentinelRaw,
+    });
+    const showOnboarding = shouldShowOnboarding(onboardingRaw);
+    if (legacyRaw !== null && sentinelRaw === null) {
+      if (decision.shouldSeedCurrentCategoryFromLegacy) {
+        // A previous claimant may have saved its marker but not the sentinel.
+        // Only this ambiguous upgrade needs to inspect the other inventories.
+        try {
+          const others = await Promise.all(
+            minimalPairs
+              .filter(({ category }) => category !== categoryKey)
+              .map(({ category }) =>
+                storage.getItem(buildPlacementStorageKey(category))
+              )
+          );
+          if (others.some((value) => value !== null)) {
+            await storage.setItem(
+              PLACEMENT_LEGACY_MIGRATION_KEY,
+              serializePlacementDone()
+            );
+            return { showOnboarding, showPlacement: true };
+          }
+          await storage.setItem(key, serializePlacementDone());
+        } catch {
+          return { showOnboarding, showPlacement: true };
+        }
+      }
+      // Acknowledged category marker first. If interrupted, the next read
+      // detects the claimant above and retries only this sentinel.
+      await storage
+        .setItem(PLACEMENT_LEGACY_MIGRATION_KEY, serializePlacementDone())
+        .catch(() => {});
+    }
+    return { showOnboarding, showPlacement: decision.shouldShowPlacement };
   });
-
-  if (decision.shouldSeedCurrentCategoryFromLegacy) {
-    await storage
-      .setItem(perCategoryKey, serializePlacementDone())
-      .catch(() => {});
-  }
-  if (decision.shouldWriteLegacyMigrationSentinel) {
-    await storage
-      .setItem(PLACEMENT_LEGACY_MIGRATION_KEY, serializePlacementDone())
-      .catch(() => {});
-  }
-
-  return {
-    showOnboarding: shouldShowOnboarding(onboardingRaw),
-    showPlacement: decision.shouldShowPlacement,
-  };
 }
 
-async function markPlacementDone(categoryKey: string): Promise<void> {
-  const perCategoryKey = buildPlacementStorageKey(categoryKey);
-  await AsyncStorage.setItem(perCategoryKey, serializePlacementDone()).catch(
-    () => {}
-  );
+interface PlacementReceipt {
+  saved: Promise<boolean>;
+  isCurrent(): boolean;
+}
+interface Completion {
+  receipt?: PlacementReceipt;
+  failed: boolean;
+}
+const assessments = new Map<string, symbol>();
+const pending = new Map<string, Completion>();
+const retaking = new Map<string, Promise<void>>();
+const listeners = new Set<(key: string) => void>();
+function changed(key: string) {
+  for (const listener of listeners) listener(key);
 }
 
-/**
- * `categoryKey` is null until the learner language is resolved; nothing
- * category-dependent (including legacy placement seeding) runs before then.
- */
+function saveMarker(key: string, completion: Completion) {
+  completion.failed = false;
+  return ordered(async () => {
+    if (pending.get(key) !== completion) return;
+    const current = () => !completion.receipt || completion.receipt.isCurrent();
+    try {
+      if (current()) {
+        await AsyncStorage.setItem(
+          buildPlacementStorageKey(key),
+          serializePlacementDone()
+        );
+        // A reset can supersede a marker that was already in flight.
+        if (!current())
+          await AsyncStorage.removeItem(buildPlacementStorageKey(key));
+      }
+      pending.delete(key);
+    } catch {
+      completion.failed = true;
+    }
+    changed(key);
+  });
+}
+
+function retryMarker(key: string) {
+  const completion = pending.get(key);
+  if (completion?.failed) void saveMarker(key, completion);
+}
+
+export function retakePlacement(key: string) {
+  const issued = retaking.get(key);
+  if (issued) return issued;
+  const operation = ordered(async () => {
+    // Protect the grant before removing its only evidence.
+    await AsyncStorage.setItem(
+      PLACEMENT_LEGACY_MIGRATION_KEY,
+      serializePlacementDone()
+    );
+    await AsyncStorage.removeItem(buildPlacementStorageKey(key));
+    assessments.delete(key);
+    pending.delete(key);
+    changed(key);
+  }).finally(() => retaking.delete(key));
+  retaking.set(key, operation);
+  return operation;
+}
+
+/** A gate belongs to one mounted assessment. Skip, focus and unmount retire it. */
 export function usePracticeEntryState(categoryKey: string | null) {
   const [showPlacement, setShowPlacement] = useState<boolean | null>(null);
   const [showOnboarding, setShowOnboarding] = useState<boolean | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [gate, setGate] = useState<symbol | null>(null);
+  const [entrySaveFailed, setEntrySaveFailed] = useState(false);
 
-  // Re-check placement each time the category changes. Legacy placement is
-  // allowed to seed only the first category opened after migration.
   useEffect(() => {
     if (categoryKey === null) return;
+    const attempt = Symbol(categoryKey);
     let cancelled = false;
-
-    initializePracticeEntryState(categoryKey)
-      .then((entryState) => {
-        if (!cancelled) {
-          setShowOnboarding(entryState.showOnboarding);
-          setShowPlacement(entryState.showPlacement);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setShowOnboarding(false);
-          setShowPlacement(false);
-        }
-      });
-
+    const sync = (key: string) => {
+      if (key === categoryKey) setEntrySaveFailed(!!pending.get(key)?.failed);
+    };
+    listeners.add(sync);
+    sync(categoryKey);
+    const open = (entry: PracticeEntryState) => {
+      if (cancelled) return;
+      if (entry.showPlacement) assessments.set(categoryKey, attempt);
+      setGate(attempt);
+      setShowPlacement(entry.showPlacement);
+      setShowOnboarding(entry.showOnboarding);
+    };
+    if (pending.has(categoryKey) && !retaking.has(categoryKey)) {
+      // Don't block practice on an outstanding storage acknowledgement.
+      open({ showPlacement: false, showOnboarding: false });
+      retryMarker(categoryKey);
+    } else {
+      initializePracticeEntryState(categoryKey)
+        .then(open)
+        .catch(() => open({ showPlacement: true, showOnboarding: false }));
+    }
     return () => {
       cancelled = true;
+      if (assessments.get(categoryKey) === attempt)
+        assessments.delete(categoryKey);
+      listeners.delete(sync);
     };
   }, [categoryKey, refreshToken]);
 
   const refreshEntryState = useCallback(() => {
-    // Tabs remain mounted while the user visits Settings. Return to the
-    // loading gate before rereading storage so stale practice content cannot
-    // flash after a placement reset.
+    if (categoryKey && assessments.get(categoryKey) === gate)
+      assessments.delete(categoryKey);
     setShowPlacement(null);
     setShowOnboarding(null);
     setRefreshToken((current) => current + 1);
-  }, []);
+  }, [categoryKey, gate]);
 
   const completeOnboarding = useCallback(async () => {
     try {
       await markOnboardingSeen();
     } catch {
-      // Write failure: onboarding may reappear on next cold launch.
-      // User continues in the current session.
+      // Onboarding may reappear on the next cold launch.
     }
     setShowOnboarding(false);
   }, []);
 
-  const completePlacement = useCallback(async () => {
-    if (categoryKey === null) return;
-    await markPlacementDone(categoryKey);
-    setShowPlacement(false);
-  }, [categoryKey]);
+  const isCurrentPlacement = useCallback(
+    () =>
+      categoryKey !== null &&
+      assessments.get(categoryKey) === gate &&
+      !retaking.has(categoryKey),
+    [categoryKey, gate]
+  );
 
-  const skipPlacement = useCallback(async () => {
-    if (categoryKey === null) return;
-    await markPlacementDone(categoryKey);
-    setShowPlacement(false);
+  const completePlacement = useCallback(
+    async (receipt?: PlacementReceipt) => {
+      if (!categoryKey || !gate || !isCurrentPlacement()) return;
+      assessments.delete(categoryKey);
+      const completion = { receipt, failed: false };
+      pending.set(categoryKey, completion);
+      setShowPlacement(false);
+      if (!receipt) return saveMarker(categoryKey, completion);
+      void receipt.saved.then((saved) => {
+        if (pending.get(categoryKey) !== completion) return;
+        if (saved) void saveMarker(categoryKey, completion);
+        else {
+          pending.delete(categoryKey);
+          changed(categoryKey);
+        }
+      });
+    },
+    [categoryKey, gate, isCurrentPlacement]
+  );
+
+  const skipPlacement = useCallback(
+    () => completePlacement(),
+    [completePlacement]
+  );
+  const retryEntrySave = useCallback(() => {
+    if (categoryKey) retryMarker(categoryKey);
   }, [categoryKey]);
 
   return {
@@ -136,8 +251,11 @@ export function usePracticeEntryState(categoryKey: string | null) {
     showPlacement,
     completeOnboarding,
     completePlacement,
+    isCurrentPlacement,
     skipPlacement,
     refreshEntryState,
+    entrySaveFailed,
+    retryEntrySave,
     isLoading: showPlacement === null || showOnboarding === null,
     isPracticeReady: showOnboarding === false && showPlacement === false,
   };

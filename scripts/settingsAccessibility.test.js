@@ -23,6 +23,9 @@ const plain = (value) => JSON.parse(JSON.stringify(value));
 
 function mountSettings({ isCategoryResolved, categoryIndex = 2, themeMode = 'dark' }) {
   const calls = { selected: [], refreshed: 0, toggledVoices: [], themes: [], englishUI: [] };
+  const alerts = [];
+  let focus;
+  const nav = { addListener: (_, handler) => { focus = handler; return () => {}; } };
   const storage = {
     async getItem() {
       return null;
@@ -34,6 +37,7 @@ function mountSettings({ isCategoryResolved, categoryIndex = 2, themeMode = 'dar
     path.join(ROOT, 'app', '(tabs)', 'settings.tsx'),
     new Map(),
     {
+      'expo-router': { useNavigation: () => nav },
       'react-native': {
         View: 'View',
         Text: 'Text',
@@ -41,7 +45,7 @@ function mountSettings({ isCategoryResolved, categoryIndex = 2, themeMode = 'dar
         TouchableOpacity: 'TouchableOpacity',
         ActivityIndicator: 'ActivityIndicator',
         StyleSheet: { create: (styles) => styles, hairlineWidth: 1 },
-        Alert: { alert: () => {} },
+        Alert: { alert: (_, msg) => alerts.push(msg) },
         useWindowDimensions: () => ({ width: 390, height: 844 }),
       },
       '@expo/vector-icons': { Ionicons: 'Ionicons' },
@@ -116,7 +120,7 @@ function mountSettings({ isCategoryResolved, categoryIndex = 2, themeMode = 'dar
       node.props.onPress();
     });
   const texts = (node) => node.findAllByType('Text').map((text) => text.props.children);
-  return { root, calls, pressables, byRole, headerFor, press, texts };
+  return { root, alerts, storage, focus: () => focus(), calls, pressables, byRole, headerFor, press, texts };
 }
 
 function runTest(name, fn) {
@@ -215,6 +219,40 @@ try {
     const view = mountSettings({ isCategoryResolved: true });
     assert.strictEqual(view.headerFor('placementTest').props.accessibilityRole, 'button');
   });
-} finally {
+} catch (error) {
   Object.assign(globalThis, previousGlobals);
+  throw error;
 }
+
+module.exports = (async () => {
+  const view = mountSettings({ isCategoryResolved: true, categoryIndex: 0 });
+  const key = '@placementDone_日本語';
+  const sentinel = '@placementDoneLegacyMigrated';
+  const writes = [];
+  let marker = '1';
+  view.storage.getItem = async () => marker;
+  view.storage.setItem = async k => { writes.push(k); throw new Error('sentinel'); };
+  view.storage.removeItem = async k => { writes.push(k); throw new Error('remove'); };
+  const tap = () => view.headerFor('placementTest').props.onPress();
+  await TestRenderer.act(async () => { await tap(); });
+  assert.deepStrictEqual(view.alerts, ['placementResetFailed']);
+  assert.deepStrictEqual(writes, [sentinel]);
+  view.storage.setItem = async k => { writes.push(k); };
+  await TestRenderer.act(async () => { await tap(); });
+  assert.deepStrictEqual(view.alerts, ['placementResetFailed', 'placementResetFailed']);
+  assert.deepStrictEqual(writes, [sentinel, sentinel, key]);
+  await TestRenderer.act(async () => view.focus());
+  const status = () => view.texts(view.headerFor('placementTest'));
+  assert.ok(status().includes('placementCompleted'));
+  let release;
+  view.storage.getItem = () => new Promise(resolve => { release = resolve; });
+  await TestRenderer.act(async () => view.focus());
+  view.storage.removeItem = async k => { writes.push(k); marker = null; };
+  await TestRenderer.act(async () => { await Promise.all([tap(), tap()]); });
+  await TestRenderer.act(async () => release('1'));
+  assert.ok(status().includes('retakePlacement'));
+  assert.deepStrictEqual(writes, [sentinel, sentinel, key, sentinel, key]);
+  assert.equal(view.alerts.filter(x => x === 'placementResetConfirm').length, 1);
+  TestRenderer.act(() => view.root.unmount());
+  console.log('ok - Settings retries failed retakes, ignores stale reads and confirms one successful removal');
+})().finally(() => Object.assign(globalThis, previousGlobals));

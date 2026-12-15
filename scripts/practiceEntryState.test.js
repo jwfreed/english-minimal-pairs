@@ -110,6 +110,46 @@ async function runTest(name, fn) {
 }
 
 module.exports = (async () => {
+  await runTest('one legacy placement claim survives concurrency and interruption', async () => {
+    const legacy = '@placementDone';
+    const sentinel = '@placementDoneLegacyMigrated';
+    const japanese = '@placementDone_日本語';
+    const chinese = '@placementDone_中文';
+    const init = (storage) => loadTsModule(hookPath, new Map(), {
+      '@react-native-async-storage/async-storage': storage,
+    }).initializePracticeEntryState;
+    for (const failure of ['none', 'seed', 'sentinel', 'read']) {
+      const storage = createStorage({ [legacy]: '1' });
+      const begin = init(storage);
+      const { getItem, setItem } = storage;
+      storage.setItem = async (k,v) => {
+        if ((failure === 'seed' && k === japanese) ||
+            (failure === 'sentinel' && k === sentinel)) throw new Error('write');
+        await setItem(k,v);
+      };
+      storage.getItem = async k => {
+        if (failure === 'read' && k === chinese) throw new Error('read');
+        return getItem(k);
+      };
+      if (failure === 'none') {
+        const results = await Promise.all(['日本語', '中文', '日本語'].map(k => begin(k)));
+        assert.deepStrictEqual(results.map(r => r.showPlacement), [false, true, false]);
+        assert.equal(storage.writes.length, 2);
+      } else {
+        const first = await begin('日本語');
+        assert.equal(first.showPlacement, failure !== 'sentinel');
+        assert.equal(storage.values.has(sentinel), false);
+        assert.equal(storage.values.has(japanese), failure === 'sentinel');
+      }
+      storage.setItem = setItem;
+      storage.getItem = getItem;
+      const next = await init(storage)('中文');
+      assert.equal(next.showPlacement, storage.values.has(japanese));
+      assert.equal(storage.values.has(chinese), !storage.values.has(japanese));
+      assert.equal(storage.values.get(sentinel), '1');
+    }
+  });
+
   await runTest('fresh entry shows onboarding and placement after initialization', async () => {
     const storage = createStorage();
     const harness = createHookHarness();

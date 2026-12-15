@@ -108,8 +108,8 @@ export function usePracticeSession({
     visible,
     promote,
     mastery,
-    setPlacementLevels,
-    isLoading,
+    setPlacementLevels: assignLevels,
+    isLoading: hydrating,
     persistence: masteryPersistence,
     saveNeedsAttention: masteryNeedsAttention,
     retryPendingSave,
@@ -117,7 +117,18 @@ export function usePracticeSession({
     applyRecovery: applyMasteryRecovery,
   } = useContrastPairs(catObj.pairs, catObj.category);
 
-  const masteryBlocked = masteryPersistence === 'blocked';
+  // This delay only changes presentation. Never abandon or bypass the read.
+  // Until it settles, show the blocked notice and keep practice in memory.
+  const [stalled, setStalled] = useState<string | null>(null);
+  useEffect(() => {
+    setStalled(null);
+    if (!hydrating) return;
+    const timer = setTimeout(() => setStalled(catObj.category), 3000);
+    return () => clearTimeout(timer);
+  }, [catObj.category, hydrating]);
+  const readStalled = hydrating && stalled === catObj.category;
+  const isLoading = hydrating && !readStalled;
+  const masteryBlocked = masteryPersistence === 'blocked' || readStalled;
   const historyBlocked = historyPersistence === 'blocked';
   const recoverProgress = useProgressRecovery(
     useMemo(
@@ -240,6 +251,33 @@ export function usePracticeSession({
       setStableVisible(visible);
     }
   }, [visible, isLoading]);
+
+  // A completed assessment replaces the evidence for this L1. Focus and Skip
+  // never enter here. Keep attempt IDs monotonic so late terminals stay stale.
+  const setPlacementLevels = useCallback(
+    (levels: Record<string, number>) => {
+      const group = activeGroup ?? selectedPair?.group;
+      const remaining = { ...practiceStateRef.current };
+      for (const name of new Set(catObj.pairs.map((pair) => pair.group))) {
+        delete remaining[resolveProgressionKey(catObj.category, name)];
+      }
+      practiceStateRef.current = remaining;
+      dispatchPracticePlayback({ kind: 'session-reset' });
+      dispatchTrialScheduling({ kind: 'session-reset' });
+      setFeedback(null);
+      setPromotedLevel(null);
+      scrollingRef.current = false;
+      lastStartedContrastRef.current = null;
+      setPairIndex(group ? selectPairIndexAfterPromotion({
+        pairs: catObj.pairs,
+        mastery: practiceTierMap(levels),
+        group,
+        promotedTier: practiceTierOf(levels[group]),
+      }) : 0);
+      return assignLevels(levels);
+    },
+    [activeGroup, assignLevels, catObj, dispatchPracticePlayback, dispatchTrialScheduling, selectedPair]
+  );
 
   // Read at render: every answer updates the ref and then re-renders via
   // feedback state, so these reflect the latest answer.
@@ -366,7 +404,7 @@ export function usePracticeSession({
 
   const handlePlay = useCallback(async () => {
     const currentPlayback = playbackStateRef.current;
-    if (isPracticePlaybackActive(currentPlayback) || isSpeaking) return;
+    if (isLoading || isPracticePlaybackActive(currentPlayback) || isSpeaking) return;
 
     timerRef.current?.poke();
     // Each round is another chance to save mastery a failed write left pending.
@@ -386,7 +424,10 @@ export function usePracticeSession({
       currentPlayback.status === 'failed' &&
       currentPlayback.reason === 'deferred-prompt-mismatch';
     const currentPrompt =
-      currentPlayback.status === 'idle' || retryingUnavailablePrompt
+      currentPlayback.status === 'idle' ||
+      retryingUnavailablePrompt ||
+      !selectedPair ||
+      buildTrialPairId(selectedPair) !== currentPlayback.attempt.prompt.pairId
         ? null
         : currentPlayback.attempt.prompt;
     const playback = choosePlaybackForRound({
@@ -456,6 +497,7 @@ export function usePracticeSession({
     feedback,
     findVisiblePairIndex,
     markScheduledPair,
+    isLoading,
     isSpeaking,
     retryPendingSave,
     safePairIndex,
@@ -672,11 +714,12 @@ export function usePracticeSession({
   }, [visible]);
 
   const playbackState = playbackStateRef.current;
-  const playedIdx =
-    playbackState.status === 'idle'
-      ? null
-      : playbackState.attempt.prompt.playedIdx;
-  const canAnswer = canAnswerPracticePrompt(playbackState);
+  const matchesPrompt =
+    playbackState.status !== 'idle' &&
+    !!selectedPair &&
+    buildTrialPairId(selectedPair) === playbackState.attempt.prompt.pairId;
+  const playedIdx = matchesPrompt ? playbackState.attempt.prompt.playedIdx : null;
+  const canAnswer = matchesPrompt && canAnswerPracticePrompt(playbackState);
   const isPromptPlaybackActive = isPracticePlaybackActive(playbackState);
 
   return {
@@ -684,7 +727,7 @@ export function usePracticeSession({
     audioModeReady,
     canAnswer,
     contrastDetailPairs,
-    feedback,
+    feedback: matchesPrompt ? feedback : null,
     handleAnswer,
     handleCompareWord,
     handleContrastDetailPairSelect,

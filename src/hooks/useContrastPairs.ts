@@ -64,6 +64,157 @@ const hydrated = (
   mastery: MasteryMap = {}
 ): MasteryState => ({ key, hydration, mastery, mutation: null });
 
+// Tabs are keyed by L1. Keep the one legacy writer alive when React replaces
+// those screens. Only mounted subscribers retain React setters.
+const pendingWrites = new Map<string, MasteryMap | null>();
+// Only carry blocked progress across readers of the same malformed bytes.
+interface BlockedMastery {
+  raw: string;
+  mastery: MasteryMap;
+  attempted?: MasteryMap;
+}
+const blocked = new Map<string, BlockedMastery>();
+const keyRevisions = new Map<string, number>();
+const listeners = new Set<(change?: MasteryState, error?: unknown) => void>();
+let flushing: Promise<void> | null = null;
+let flushAgain = false;
+let writeFailing = false;
+
+// Placement may be followed by practice before storage replies. Only the
+// latest acknowledged revision of this assignment can open its durable gate.
+const placements = new Map<
+  string,
+  {
+    resolve: (saved: boolean) => void;
+    waiting?: MasteryMap;
+  }
+>();
+
+function registerPlacement(key: string, waiting?: MasteryMap) {
+  placements.get(key)?.resolve(false);
+  let resolve!: (saved: boolean) => void;
+  const saved = new Promise<boolean>((done) => {
+    resolve = done;
+  });
+  const assignment = { resolve, waiting };
+  placements.set(key, assignment);
+  return { saved, isCurrent: () => placements.get(key) === assignment };
+}
+
+function bumpRevision(key: string) {
+  keyRevisions.set(key, (keyRevisions.get(key) ?? 0) + 1);
+}
+
+async function readCurrent(key: string) {
+  for (;;) {
+    const revision = keyRevisions.get(key);
+    const raw = await AsyncStorage.getItem(key);
+    if (keyRevisions.get(key) === revision) return raw;
+  }
+}
+
+function notify(change?: MasteryState, error?: unknown) {
+  if (!pendingWrites.size) writeFailing = false;
+  for (const listener of listeners) listener(change, error);
+}
+
+function enqueueMastery(key: string, mastery: MasteryMap | null) {
+  blocked.delete(key);
+  pendingWrites.set(key, mastery);
+  bumpRevision(key);
+  notify(hydrated(key, 'ready', mastery ?? {}));
+  return flushPendingWrites();
+}
+
+function legacyState(
+  key: string,
+  raw: string | null,
+  fallback: MasteryMap = {}
+) {
+  const pending = pendingWrites.get(key);
+  if (pending !== undefined) return hydrated(key, 'ready', pending ?? {});
+  const stored = readStoredMastery(raw);
+  const prior = blocked.get(key);
+  const assignment = placements.get(key);
+  const waiting = assignment?.waiting;
+  if (assignment) assignment.waiting = undefined;
+  if (raw !== null && stored.status === 'malformed') {
+    const source =
+      prior?.raw === raw ? prior : { raw, mastery: stored.mastery };
+    if (prior && prior.raw !== raw) assignment?.resolve(false);
+    if (waiting) source.mastery = waiting;
+    blocked.set(key, source);
+    return hydrated(key, 'failed', source.mastery);
+  }
+  blocked.delete(key);
+  if (waiting) {
+    void enqueueMastery(key, waiting);
+    return hydrated(key, 'ready', waiting);
+  }
+  // A rejected replacement may actually have landed. Only those exact bytes
+  // authorize continuing from the newer work made during that replacement.
+  if (prior?.attempted && raw === serializeMastery(prior.attempted)) {
+    // A read could hit the native cache. Completion requires a write ack.
+    if (assignment || prior.attempted !== prior.mastery) {
+      void enqueueMastery(key, prior.mastery);
+    }
+    return hydrated(key, 'ready', prior.mastery);
+  }
+  if (prior) placements.get(key)?.resolve(false);
+  return hydrated(key, 'ready', raw === null ? fallback : stored.mastery);
+}
+
+// A retry takes the latest target. Give every other key a turn before
+// revisiting a key that changed during its write.
+function flushPendingWrites(): Promise<void> {
+  if (flushing) {
+    flushAgain = true;
+    return flushing;
+  }
+  if (!pendingWrites.size) return Promise.resolve();
+  flushing = (async () => {
+    do {
+      flushAgain = false;
+      const attempted = new Set<string>();
+      for (;;) {
+        const key = [...pendingWrites.keys()].find((k) => !attempted.has(k));
+        if (key === undefined) break;
+        attempted.add(key);
+        let revision: number | undefined;
+        try {
+          await writeWithRetry(async () => {
+            const target = pendingWrites.get(key);
+            revision = keyRevisions.get(key);
+            if (target === undefined) return;
+            try {
+              if (target === null) await AsyncStorage.removeItem(key);
+              else await AsyncStorage.setItem(key, serializeMastery(target));
+            } catch (error) {
+              writeFailing = true;
+              notify();
+              throw error;
+            }
+          });
+          if (keyRevisions.get(key) === revision) {
+            pendingWrites.delete(key);
+            placements.get(key)?.resolve(true);
+            bumpRevision(key);
+          } else {
+            flushAgain = true;
+          }
+          notify();
+        } catch (error) {
+          notify(undefined, error);
+        }
+      }
+    } while (flushAgain);
+  })().finally(() => {
+    flushing = null;
+    if (flushAgain && pendingWrites.size) void flushPendingWrites();
+  });
+  return flushing;
+}
+
 export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
   const storageKey = buildMasteryStorageKey(categoryKey);
   const [state, setState] = useState<MasteryState>(
@@ -72,108 +223,19 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
   const [persistenceError, setPersistenceError] = useState<unknown>(null);
   // Derived only from `pendingWrites`, never set by an individual write's
   // outcome, so an older success cannot report "saved" over newer unsaved work.
-  const [unsaved, setUnsaved] = useState({ any: false, failing: false });
+  const [unsaved, setUnsaved] = useState({
+    any: pendingWrites.size > 0,
+    failing: writeFailing,
+  });
   const [stableSaveFailed, setStableSaveFailed] = useState(false);
   const stableWriteQueue = useRef<Promise<void>>(Promise.resolve());
-  // Storage key → the latest intent storage has not acknowledged: a mastery
-  // map to write, or null for a reset (remove the key). One entry per key, so
-  // one category's unsaved progress is never replaced by another's.
-  const pendingWrites = useRef(new Map<string, MasteryMap | null>());
-  // Bumped whenever a key's intent is registered or acknowledged. A read whose
-  // key changed revision while it was in flight observed storage from before
-  // that write and must not be adopted.
-  const keyRevisions = useRef(new Map<string, number>());
-  const flushing = useRef<Promise<void> | null>(null);
-  const flushAgain = useRef(false);
-  const writeFailing = useRef(false);
   // Bumped by reset so reads issued before it cannot resurrect cleared mastery.
   const readGeneration = useRef(0);
   // The latest render's state and key, for callbacks that outlive a render.
   const latest = useRef({ state, storageKey });
   latest.current = { state, storageKey };
-  // The malformed bytes this key was hydrated from, when that is why it is
-  // blocked. While it matches storage, the in-memory mastery is exactly those
-  // bytes' valid levels plus what the learner did since.
-  const blockedRaw = useRef<{ key: string; raw: string } | null>(null);
-
-  const bumpRevision = useCallback((key: string) => {
-    keyRevisions.current.set(key, (keyRevisions.current.get(key) ?? 0) + 1);
-  }, []);
-
-  /** Reads a key, re-reading if a write to it was registered or landed meanwhile. */
-  const readCurrent = useCallback(async (key: string) => {
-    for (;;) {
-      const revision = keyRevisions.current.get(key);
-      const raw = await AsyncStorage.getItem(key);
-      if (keyRevisions.current.get(key) === revision) return raw;
-    }
-  }, []);
-
-  const syncUnsaved = useCallback(() => {
-    const any = pendingWrites.current.size > 0;
-    if (!any) writeFailing.current = false;
-    const failing = writeFailing.current;
-    setUnsaved((current) =>
-      current.any === any && current.failing === failing
-        ? current
-        : { any, failing }
-    );
-  }, []);
-
-  // The single writer for legacy mastery. One storage operation at a time, and
-  // each attempt (including a retry) takes the key's latest intent, so:
-  // an older snapshot never lands after a newer one; a reset issued while a
-  // write is in flight or retrying is applied after it and wins; and a key
-  // whose write keeps failing keeps its intent without holding up other keys.
-  const flushPendingWrites = useCallback((): Promise<void> => {
-    if (flushing.current) {
-      // New intents may have arrived for keys this pass already gave up on.
-      flushAgain.current = true;
-      return flushing.current;
-    }
-    const pending = pendingWrites.current;
-    flushing.current = (async () => {
-      do {
-        flushAgain.current = false;
-        const attempted = new Set<string>();
-        for (;;) {
-          const key = [...pending.keys()].find((k) => !attempted.has(k));
-          if (key === undefined) break;
-          attempted.add(key);
-          let written: MasteryMap | null | undefined;
-          try {
-            await writeWithRetry(() => {
-              written = pending.get(key);
-              if (written === undefined) return Promise.resolve();
-              return (
-                written === null
-                  ? AsyncStorage.removeItem(key)
-                  : AsyncStorage.setItem(key, serializeMastery(written))
-              ).catch((error) => {
-                writeFailing.current = true;
-                syncUnsaved();
-                throw error;
-              });
-            });
-            if (pending.get(key) === written) {
-              pending.delete(key);
-              bumpRevision(key);
-            } else {
-              // A newer intent arrived during the write. It waits for the
-              // next pass, so every other key gets its turn first.
-              flushAgain.current = true;
-            }
-          } catch (error) {
-            setPersistenceError(error);
-          }
-          syncUnsaved();
-        }
-      } while (flushAgain.current);
-    })().finally(() => {
-      flushing.current = null;
-    });
-    return flushing.current;
-  }, [bumpRevision, syncUnsaved]);
+  const mounted = useRef(false);
+  const plans = useRef(new WeakSet<RecoveryPlan>());
 
   const { mastery } = state;
   const isLoading = state.key !== storageKey || state.hydration === 'loading';
@@ -181,17 +243,44 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
     historicalIdentityMapping.resolveCategoryLabel(categoryKey);
   const rolloutState = FEATURE_FLAGS.contrastMasteryRollout;
   const stablePathEnabled =
-    isContrastMasteryAuthoritative(rolloutState) &&
-    languageId !== undefined;
+    isContrastMasteryAuthoritative(rolloutState) && languageId !== undefined;
   const shadowPathEnabled =
-    isContrastMasteryShadowEnabled(rolloutState) &&
-    languageId !== undefined;
+    isContrastMasteryShadowEnabled(rolloutState) && languageId !== undefined;
+
+  useEffect(() => {
+    if (stablePathEnabled) return;
+    const sync = (change?: MasteryState, error?: unknown) => {
+      if (change?.key === storageKey) {
+        latest.current = { state: change, storageKey };
+        setState(change);
+      }
+      if (error) setPersistenceError(error);
+      const any = pendingWrites.size > 0;
+      const failing = writeFailing;
+      setUnsaved((current) =>
+        current.any === any && current.failing === failing
+          ? current
+          : { any, failing }
+      );
+    };
+    mounted.current = true;
+    listeners.add(sync);
+    sync();
+    return () => {
+      mounted.current = false;
+      plans.current = new WeakSet();
+      listeners.delete(sync);
+    };
+  }, [stablePathEnabled, storageKey]);
 
   // Load persisted mastery on mount / category change
   useEffect(() => {
     let cancelled = false;
     // Reset to loading state so the UI doesn't render stale data
-    setState(hydrated(storageKey, 'loading'));
+    const provisional = stablePathEnabled
+      ? undefined
+      : placements.get(storageKey)?.waiting;
+    setState(hydrated(storageKey, 'loading', provisional));
     // Only a state still awaiting this read may adopt it; a reset or a newer
     // refresh supersedes it.
     const settle = (next: MasteryState) =>
@@ -220,25 +309,17 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
             }
           }
         } else {
+          const pending = pendingWrites.get(storageKey);
+          if (pending !== undefined)
+            settle(hydrated(storageKey, 'ready', pending ?? {}));
           const raw = await readCurrent(storageKey);
           if (!cancelled) {
-            // An intent still waiting to be written to this key (a mastery
-            // map, or a reset) is newer than whatever storage holds.
-            const unsavedIntent = pendingWrites.current.get(storageKey);
-            if (unsavedIntent !== undefined) {
-              settle(hydrated(storageKey, 'ready', unsavedIntent ?? {}));
-              return;
-            }
-            const stored = readStoredMastery(raw);
-            if (stored.status === 'malformed') {
-              // Not "no saved mastery": hydrating it as writable would let
-              // the next save destroy it. Its valid levels stay readable.
-              blockedRaw.current = raw === null ? null : { key: storageKey, raw };
-              settle(hydrated(storageKey, 'failed', stored.mastery));
+            const next = legacyState(storageKey, raw);
+            settle(next);
+            if (next.hydration === 'failed') {
               setPersistenceError(new Error(MALFORMED_MASTERY_ERROR));
               return;
             }
-            settle(hydrated(storageKey, 'ready', stored.mastery));
             if (shadowPathEnabled && languageId) {
               void compareMasteryInShadow(
                 AsyncStorage,
@@ -250,36 +331,38 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
         }
       } catch (error) {
         if (!cancelled) {
-          settle(hydrated(storageKey, 'failed'));
+          const provisional = stablePathEnabled
+            ? undefined
+            : placements.get(storageKey)?.waiting ??
+              blocked.get(storageKey)?.mastery;
+          settle(hydrated(storageKey, 'failed', provisional));
           setPersistenceError(error);
         }
       }
     })();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [
     categoryKey,
     languageId,
-    readCurrent,
     rolloutState,
     shadowPathEnabled,
     stablePathEnabled,
     storageKey,
   ]);
 
-  // Persist learner mutations of mastery hydrated from this exact key
+  // Stable compatibility writes retain the existing effect and order.
   useEffect(() => {
     if (
+      !stablePathEnabled ||
       state.key !== storageKey ||
       state.hydration !== 'ready' ||
       !state.mutation
-    ) {
-      // Nothing to register (e.g. a mutation over a blocked read): make the
-      // optimistic "unsaved" mark from the mutation match what is pending.
-      syncUnsaved();
+    )
       return;
-    }
     const { mastery: nextMastery, mutation: provenance } = state;
-    if (stablePathEnabled && languageId) {
+    if (languageId) {
       stableWriteQueue.current = stableWriteQueue.current
         .then(async () => {
           const result = await writeCompatibleMastery(
@@ -296,15 +379,8 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
         .catch(setPersistenceError);
       return;
     }
-    pendingWrites.current.set(storageKey, nextMastery);
-    bumpRevision(storageKey);
-    syncUnsaved();
-    void flushPendingWrites();
   }, [
-    bumpRevision,
     categoryKey,
-    flushPendingWrites,
-    syncUnsaved,
     languageId,
     rolloutState,
     stablePathEnabled,
@@ -316,25 +392,48 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
     return selectVisiblePairsByMastery(pairs, practiceTierMap(mastery));
   }, [pairs, mastery]);
 
-  // Batched with the mutation itself, so the render that first shows new
-  // mastery already reports it unsaved; the persist effect then registers it.
-  const markUnsaved = useCallback(() => {
-    setUnsaved((current) => (current.any ? current : { ...current, any: true }));
-  }, []);
+  const mutate = useCallback(
+    (
+      mutation: 'practice' | 'placement',
+      update: (map: MasteryMap) => MasteryMap
+    ) => {
+      const current = latest.current.state;
+      if (
+        current.key !== storageKey ||
+        latest.current.storageKey !== storageKey
+      )
+        return;
+      const next = { ...current, mastery: update(current.mastery), mutation };
+      const assignment = placements.get(storageKey);
+      if (!stablePathEnabled && assignment?.waiting)
+        assignment.waiting = next.mastery;
+      if (!stablePathEnabled && current.hydration === 'ready') {
+        void enqueueMastery(storageKey, next.mastery);
+      } else if (
+        !stablePathEnabled &&
+        current.hydration === 'failed' &&
+        blocked.has(storageKey)
+      ) {
+        const source = blocked.get(storageKey)!;
+        source.mastery = next.mastery;
+        bumpRevision(storageKey);
+        notify(hydrated(storageKey, 'failed', next.mastery));
+      } else {
+        latest.current = { storageKey, state: next };
+        setState(next);
+      }
+    },
+    [stablePathEnabled, storageKey]
+  );
 
   const promote = useCallback(
     (group: string) => {
-      markUnsaved();
-      setState((current) => ({
-        ...current,
-        mastery: {
-          ...current.mastery,
-          [group]: nextMasteryLevel(current.mastery[group]),
-        },
-        mutation: 'practice',
+      mutate('practice', (map) => ({
+        ...map,
+        [group]: nextMasteryLevel(map[group]),
       }));
     },
-    [markUnsaved]
+    [mutate]
   );
 
   /**
@@ -342,18 +441,35 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
    * category's levels. Placement sets practice tiers only: every level is
    * clamped to 1–6 so placement can never record final-tier completion.
    */
-  const setPlacementLevels = useCallback((levels: MasteryMap) => {
-    const placed: MasteryMap = {};
-    for (const [group, level] of Object.entries(levels)) {
-      placed[group] = Math.max(1, practiceTierOf(level));
-    }
-    markUnsaved();
-    setState((current) => ({
-      ...current,
-      mastery: placed,
-      mutation: 'placement',
-    }));
-  }, [markUnsaved]);
+  const setPlacementLevels = useCallback(
+    (levels: MasteryMap) => {
+      const placed: MasteryMap = {};
+      for (const [group, level] of Object.entries(levels)) {
+        placed[group] = Math.max(1, practiceTierOf(level));
+      }
+      if (stablePathEnabled) {
+        mutate('placement', () => placed);
+        return;
+      }
+      const current = latest.current.state;
+      if (
+        !mounted.current ||
+        current.key !== storageKey ||
+        latest.current.storageKey !== storageKey
+      )
+        return;
+      const trusted =
+        current.hydration === 'ready' ||
+        (current.hydration === 'failed' && blocked.has(storageKey));
+      const receipt = registerPlacement(
+        storageKey,
+        trusted ? undefined : placed
+      );
+      mutate('placement', () => placed);
+      return receipt;
+    },
+    [mutate, stablePathEnabled, storageKey]
+  );
 
   const resetMastery = useCallback(async () => {
     readGeneration.current += 1;
@@ -382,20 +498,10 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
     // The reset replaces any unsaved mastery for this key and goes through
     // the same writer, so it is ordered after a write already in flight and
     // is itself retried if storage rejects it.
-    pendingWrites.current.set(storageKey, null);
-    bumpRevision(storageKey);
-    syncUnsaved();
-    await flushPendingWrites();
-  }, [
-    bumpRevision,
-    categoryKey,
-    flushPendingWrites,
-    syncUnsaved,
-    languageId,
-    rolloutState,
-    stablePathEnabled,
-    storageKey,
-  ]);
+    placements.get(storageKey)?.resolve(false);
+    placements.delete(storageKey);
+    await enqueueMastery(storageKey, null);
+  }, [categoryKey, languageId, rolloutState, stablePathEnabled, storageKey]);
 
   /** Re-read mastery from AsyncStorage (e.g. when the tab gains focus). */
   const refresh = useCallback(async () => {
@@ -428,20 +534,24 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
         return;
       }
       const raw = await readCurrent(storageKey);
-      const unsavedIntent = pendingWrites.current.get(storageKey);
-      const stored = readStoredMastery(raw);
-      if (unsavedIntent === undefined && stored.status === 'malformed') {
-        setPersistenceError(new Error(MALFORMED_MASTERY_ERROR));
+      if (
+        !mounted.current ||
+        latest.current.storageKey !== storageKey ||
+        generation !== readGeneration.current
+      )
         return;
-      }
-      // As before, a missing key keeps the in-memory mastery.
-      applyRead((current) =>
-        unsavedIntent !== undefined
-          ? unsavedIntent ?? {}
-          : raw
-            ? stored.mastery
-            : current
+      const current = latest.current.state;
+      const next = legacyState(
+        storageKey,
+        raw,
+        current.key === storageKey && current.hydration === 'ready'
+          ? current.mastery
+          : {}
       );
+      if (next.hydration === 'failed') {
+        setPersistenceError(new Error(MALFORMED_MASTERY_ERROR));
+      }
+      setState(next);
       if (shadowPathEnabled && languageId) {
         void compareMasteryInShadow(
           AsyncStorage,
@@ -455,7 +565,6 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
   }, [
     categoryKey,
     languageId,
-    readCurrent,
     rolloutState,
     shadowPathEnabled,
     stablePathEnabled,
@@ -471,27 +580,39 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
    * blocked by a failed read, or an earlier recovery's write did land): the
    * hook simply resumes from it. Rejects while storage cannot be read.
    */
-  const prepareRecovery = useCallback(async (): Promise<RecoveryPlan | null> => {
-    if (stablePathEnabled) return null;
-    const raw = await readCurrent(storageKey);
-    const stored = readStoredMastery(raw);
-    if (raw === null || stored.status === 'ok') {
-      blockedRaw.current = null;
-      setPersistenceError(null);
-      setState((current) =>
-        current.key === storageKey && current.hydration === 'failed'
-          ? hydrated(storageKey, 'ready', stored.mastery)
-          : current
+  const prepareRecovery =
+    useCallback(async (): Promise<RecoveryPlan | null> => {
+      if (stablePathEnabled) return null;
+      const binding = plans.current;
+      const raw = await readCurrent(storageKey);
+      const stored = readStoredMastery(raw);
+      if (raw === null || stored.status === 'ok') {
+        if (mounted.current && latest.current.storageKey === storageKey) {
+          setPersistenceError(null);
+          notify(legacyState(storageKey, raw));
+        }
+        return null;
+      }
+      if (
+        mounted.current &&
+        latest.current.storageKey === storageKey &&
+        !pendingWrites.has(storageKey)
+      ) {
+        notify(legacyState(storageKey, raw));
+      }
+      const backupKey = await writeVerifiedBackup(
+        AsyncStorage,
+        storageKey,
+        raw
       );
-      return null;
-    }
-    const backupKey = await writeVerifiedBackup(AsyncStorage, storageKey, raw);
-    return {
-      raw,
-      backupKey,
-      keptCount: Object.keys(stored.mastery).length,
-    };
-  }, [readCurrent, stablePathEnabled, storageKey]);
+      const plan = {
+        raw,
+        backupKey,
+        keptCount: Object.keys(stored.mastery).length,
+      };
+      binding.add(plan);
+      return plan;
+    }, [stablePathEnabled, storageKey]);
 
   /**
    * Recovery step 2, after the learner confirmed. Runs as the writer's only
@@ -508,46 +629,59 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
   const applyRecovery = useCallback(
     async (plan: RecoveryPlan): Promise<void> => {
       // Wait for the writer, then hold it for the duration.
-      while (flushing.current) await flushing.current.catch(() => undefined);
+      while (flushing) await flushing.catch(() => undefined);
       const replacing = (async () => {
         const { state: now, storageKey: currentKey } = latest.current;
-        if (currentKey !== storageKey || now.key !== storageKey) {
+        if (
+          !mounted.current ||
+          !plans.current.has(plan) ||
+          currentKey !== storageKey ||
+          now.key !== storageKey
+        ) {
           throw new Error('Recovery was prepared for another category');
         }
-        if (pendingWrites.current.has(storageKey)) {
+        if (pendingWrites.has(storageKey)) {
           throw new Error('Mastery has changed since recovery was prepared');
         }
         await assertPlanStillValid(AsyncStorage, storageKey, plan);
-        const sessionStartedFromPlan =
-          now.hydration === 'failed' &&
-          blockedRaw.current?.key === storageKey &&
-          blockedRaw.current.raw === plan.raw;
-        const target = sessionStartedFromPlan
-          ? now.mastery
-          : readStoredMastery(plan.raw).mastery;
+        if (
+          !plans.current.has(plan) ||
+          !mounted.current ||
+          latest.current.storageKey !== storageKey
+        ) {
+          throw new Error('Recovery was prepared for another category');
+        }
+        if (pendingWrites.has(storageKey)) return;
+        const source = blocked.get(storageKey);
+        if (source?.raw !== plan.raw) {
+          throw new Error('Mastery has changed since recovery was prepared');
+        }
+        const target = source.mastery;
+        source.attempted = target;
         await AsyncStorage.setItem(storageKey, serializeMastery(target));
         bumpRevision(storageKey);
-        blockedRaw.current = null;
-        setPersistenceError(null);
-        // A reset or placement issued during the write is newer and stands.
-        if (!pendingWrites.current.has(storageKey)) {
-          setState((current) =>
-            current.key === storageKey && current.hydration === 'failed'
-              ? hydrated(storageKey, 'ready', target)
-              : current
-          );
+        if (pendingWrites.has(storageKey)) return;
+        const newer = blocked.get(storageKey);
+        blocked.delete(storageKey);
+        if (mounted.current && latest.current.storageKey === storageKey)
+          setPersistenceError(null);
+        if (newer?.raw === plan.raw && newer.mastery !== target) {
+          void enqueueMastery(storageKey, newer.mastery);
+        } else {
+          placements.get(storageKey)?.resolve(true);
+          notify(hydrated(storageKey, 'ready', target));
         }
       })();
-      flushing.current = replacing
+      flushing = replacing
         .catch(() => undefined)
         .finally(() => {
-          flushing.current = null;
+          flushing = null;
           // Anything queued behind the recovery is written now.
-          if (pendingWrites.current.size > 0) void flushPendingWrites();
+          if (pendingWrites.size > 0) void flushPendingWrites();
         });
       await replacing;
     },
-    [bumpRevision, flushPendingWrites, storageKey]
+    [storageKey]
   );
 
   // Learner progress over a failed read cannot be saved; retry the read. On
@@ -566,9 +700,9 @@ export const useContrastPairs = (pairs: Pair[], categoryKey: string) => {
   const persistence: MasteryPersistence =
     state.key === storageKey && state.hydration === 'failed'
       ? 'blocked'
-      : unsaved.any || stableSaveFailed
-        ? 'pending'
-        : 'saved';
+      : unsaved.any || stableSaveFailed || placements.get(storageKey)?.waiting
+      ? 'pending'
+      : 'saved';
 
   return {
     visible,

@@ -214,6 +214,15 @@ const enqueue = <T>(operation: () => Promise<T>): Promise<T> => {
   return result;
 };
 
+function appendBatch(progress: Record<string, PairStats>, batch: typeof unsavedAttempts) {
+  for (const { pairId, attempt } of batch) {
+    setEntry(progress, pairId, {
+      ...progress[pairId],
+      attempts: appendAttempt(progress[pairId]?.attempts ?? [], attempt),
+    });
+  }
+}
+
 /**
  * One write pass, retried as a whole: apply a pending reset, then save every
  * unsaved attempt in one write.
@@ -240,12 +249,7 @@ async function writePending(): Promise<void> {
       uncertainWrite = null;
       const batch = unsavedAttempts.slice();
       if (batch.length > 0) {
-        for (const { pairId, attempt } of batch) {
-          setEntry(progress, pairId, {
-            ...progress[pairId],
-            attempts: appendAttempt(progress[pairId]?.attempts ?? [], attempt),
-          });
-        }
+        appendBatch(progress, batch);
         const serialized = serializeProgress(progress);
         try {
           await AsyncStorage.setItem(PAIR_PROGRESS_STORAGE_KEY, serialized);
@@ -281,6 +285,19 @@ const enqueueWritePending = (): Promise<void> =>
  */
 export async function getProgress(): Promise<Record<string, PairStats>> {
   return (await enqueue(inspectStorage)).progress;
+}
+
+/** Include answers queued while the provider was reading history. */
+export function getLiveProgress() {
+  return enqueue(async () => {
+    const { raw, progress } = await inspectStorage();
+    const live = resetPending ? getDefaultProgress() : progress;
+    // A rejected write may already be on disk. Use the same byte-level
+    // acknowledgement as writePending, without changing the retry queue.
+    const committed = uncertainWrite?.serialized === raw ? uncertainWrite.attemptCount : 0;
+    appendBatch(live, unsavedAttempts.slice(committed));
+    return live;
+  });
 }
 
 export async function saveAttempt(
@@ -388,42 +405,24 @@ export function validPairAttempts(attempts: readonly unknown[] | undefined): Pai
   return (attempts ?? []).filter(isValidAttempt);
 }
 
-/**
- * Weighted accuracy based on the most recent N attempts.
- * Shows user's recent performance (last 20 attempts or all if fewer).
- */
-export function getWeightedAccuracy(attempts: PairAttempt[]): number {
-  const valid = validPairAttempts(attempts);
-  if (valid.length === 0) return 0;
-  
-  // Use last 20 attempts, or all attempts if fewer than 20
-  const RECENT_ATTEMPT_COUNT = 20;
-  const recentAttempts = valid.slice(-RECENT_ATTEMPT_COUNT);
-  
-  const correctCount = recentAttempts.filter(a => a.isCorrect).length;
-  return correctCount / recentAttempts.length;
+const RECENT_ATTEMPT_COUNT = 20;
+
+/** Oldest to newest. The final window also supplies the Results headline and count. */
+export function getAccuracyAndTimeOverTime(attempts: PairAttempt[]) {
+  const sorted = validPairAttempts(attempts).sort((a, b) => a.timestamp - b.timestamp);
+  let correct = 0;
+  return sorted.map((attempt, index) => {
+    if (attempt.isCorrect) correct++;
+    if (sorted[index - RECENT_ATTEMPT_COUNT]?.isCorrect) correct--;
+    const total = Math.min(index + 1, RECENT_ATTEMPT_COUNT);
+    return { accuracy: correct / total, correct, total, timestamp: attempt.timestamp };
+  });
 }
 
-/**
- * Cumulative running accuracy over time – for spark‑line charting.
- * Returns values in **0‑1 range** (the chart multiplies by 100).
- */
-export function getAccuracyAndTimeOverTime(
-  attempts: PairAttempt[]
-): { accuracy: number; timestamp: number }[] {
-  const valid = validPairAttempts(attempts);
-  if (valid.length === 0) return [];
-
-  const sorted = [...valid].sort((a, b) => a.timestamp - b.timestamp);
-  let correctSoFar = 0;
-
-  return sorted.map((a, idx) => {
-    if (a.isCorrect) correctSoFar += 1;
-    return {
-      accuracy: correctSoFar / (idx + 1),
-      timestamp: a.timestamp,
-    };
-  });
+/** Compatibility for callers that only need the latest fraction. */
+export function getWeightedAccuracy(attempts: PairAttempt[]): number {
+  const trend = getAccuracyAndTimeOverTime(attempts);
+  return trend[trend.length - 1]?.accuracy ?? 0;
 }
 
 /**

@@ -644,7 +644,7 @@ runTest('correct feedback highlights durable mastery without filling another tie
     'the transient next-tier preview contract must be removed'
   );
   assert.ok(
-    levelIndicatorSource.includes('const isFilled = tier <= currentTier;') &&
+    levelIndicatorSource.includes('showCompletedTiers ? completedTiersOf(masteryLevel) : currentTier') &&
       levelIndicatorSource.includes('backgroundColor: isFilled ? theme.accent : theme.track'),
     'only tiers earned through currentTier may render as filled'
   );

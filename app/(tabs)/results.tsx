@@ -1,5 +1,5 @@
 // app/(tabs)/results.tsx
-import React, { useMemo, useCallback, useEffect } from 'react';
+import React, { useMemo, useCallback, useEffect, useSyncExternalStore } from 'react';
 import { View, Text, StyleSheet, useWindowDimensions } from 'react-native';
 import { FlashList } from '@shopify/flash-list';
 import { useNavigation } from 'expo-router';
@@ -15,9 +15,11 @@ import { tKeys } from '@/src/constants/translationKeys';
 import PairItem from '@/src/components/PairItem';
 import LevelIndicator from '@/src/components/LevelIndicator';
 import { buildPairId } from '@/utils/idHelpers';
-import { estimateActivePracticeTime } from '@/src/storage/progressStorage';
+import { resultsPairProgress } from '@/src/domain/resultsPairProgress';
+import { validPairAttempts } from '@/src/storage/progressStorage';
 import { useContrastPairs } from '@/src/hooks/useContrastPairs';
-import { formatTranslation } from '@/utils/formatTranslation';
+import { cumulative } from '@/src/storage/practiceTime';
+import { formatPracticeTime } from '@/utils/formatPracticeTime';
 import { buildMasterySummary } from '@/src/domain/contrast/masterySummary';
 
 type ContrastHeader = {
@@ -38,7 +40,9 @@ type PairRow = {
 type ListItem = ContrastHeader | PairRow;
 
 export default function ResultsScreen() {
-  const { progress } = usePairProgress();
+  const history = usePairProgress();
+  const { progress } = history;
+  const pairRows = useMemo(() => resultsPairProgress(progress), [progress]);
   const { translate, learnerLanguageStatus } = useLanguage();
   const { categoryIndex, isCategoryResolved } = useCategory();
   const themeColors = useAllThemeColors();
@@ -50,15 +54,7 @@ export default function ResultsScreen() {
   const numColumns = isTablet ? 2 : 1;
   const gap = 16;
 
-  // Compute total practice time from per-pair response durations (consistent
-  // with the per-pair "Time Practiced" shown on each card).
-  const totalPracticeMin = useMemo(() => {
-    let totalMs = 0;
-    for (const stats of Object.values(progress)) {
-      totalMs += estimateActivePracticeTime(stats.attempts ?? []);
-    }
-    return totalMs / 60000;
-  }, [progress]);
+  const practiceTime = useSyncExternalStore(cumulative.subscribe, cumulative.snapshot);
 
   const categories = useMemo(() => minimalPairs.map((cat) => cat.category), []);
   // Until the learner's L1 is explicitly resolved, the category index is a
@@ -72,7 +68,13 @@ export default function ResultsScreen() {
   );
 
   // Get mastery data for the current category
-  const { mastery, refresh: refreshMastery } = useContrastPairs(catObj?.pairs ?? [], catObj?.category ?? '');
+  const contrast = useContrastPairs(catObj?.pairs ?? [], catObj?.category ?? '');
+  const { mastery, refresh: refreshMastery } = contrast;
+  const historyBlocked = history.persistence === 'blocked';
+  const masteryBlocked = contrast.persistence === 'blocked';
+  const blocked = historyBlocked || masteryBlocked;
+  const saveFailed = history.saveNeedsAttention || contrast.saveNeedsAttention ||
+    (practiceTime.failed && practiceTime.seconds !== undefined);
 
   // Compute mastery summary stats
   const masterySummary = useMemo(
@@ -84,7 +86,9 @@ export default function ResultsScreen() {
   // so it stays in sync with promotions made on the practice screen.
   const navigation = useNavigation();
   useEffect(() => {
+    void cumulative.sync('');
     const unsubscribe = navigation.addListener('focus', () => {
+      void cumulative.sync('');
       refreshMastery();
     });
     return unsubscribe;
@@ -121,8 +125,13 @@ export default function ResultsScreen() {
         });
       });
     }
+    // A missing row in an unreadable history is not evidence of zero practice.
+    if (historyBlocked) {
+      return items.filter(item => item.type === 'pair' &&
+        validPairAttempts(pairRows[item.id]?.attempts).length > 0);
+    }
     return items;
-  }, [catObj, numColumns]);
+  }, [catObj, numColumns, historyBlocked, pairRows]);
 
   const renderItem = useCallback(
     ({ item }: { item: ListItem }) => {
@@ -134,12 +143,14 @@ export default function ResultsScreen() {
                 {`/${item.phoneme1}/ – /${item.phoneme2}/`}
               </Text>
             </View>
-            <LevelIndicator masteryLevel={mastery[item.group] ?? 1} compact />
+            {!masteryBlocked && (
+              <LevelIndicator masteryLevel={mastery[item.group] ?? 1} compact showCompletedTiers />
+            )}
           </View>
         );
       }
 
-      const stats = progress[item.id] || { attempts: [] };
+      const stats = pairRows[item.id] || { attempts: [] };
       const itemStyle: object = numColumns > 1
         ? { flex: 1, marginRight: item.colIndex === 0 ? gap / 2 : 0, marginLeft: item.colIndex !== 0 ? gap / 2 : 0 }
         : {};
@@ -156,7 +167,7 @@ export default function ResultsScreen() {
         </View>
       );
     },
-    [progress, mastery, translate, themeColors, styles, resultsStyles, numColumns, gap],
+    [pairRows, mastery, masteryBlocked, translate, themeColors, styles, resultsStyles, numColumns, gap],
   );
 
   if (!isCategoryResolved) {
@@ -182,6 +193,14 @@ export default function ResultsScreen() {
     );
   }
 
+  if (history.isLoading || contrast.isLoading) {
+    return (
+      <View style={[styles.container, { backgroundColor: themeColors.background }]}>
+        <Text style={styles.sectionSubtitle}>{translate(tKeys.loading)}</Text>
+      </View>
+    );
+  }
+
   if (!catObj || catObj.pairs.length === 0) {
     return (
       <View
@@ -201,47 +220,67 @@ export default function ResultsScreen() {
           <Text accessibilityRole="header" style={resultsStyles.screenTitle}>
             {translate(tKeys.results)}
           </Text>
-          <Text style={resultsStyles.practicedLabel}>
-            {formatTranslation(translate(tKeys.practicedTime), {
-              minutes: totalPracticeMin.toFixed(1),
-              unit: translate(tKeys.min),
-            })}
+          <View accessible style={{ flexShrink: 1, marginStart: 12 }}>
+            {practiceTime.seconds === undefined ? (
+              <Text style={resultsStyles.practicedLabel}>
+                {translate(practiceTime.failed ? tKeys.timeUnavailable : tKeys.loading)}
+              </Text>
+            ) : (
+              <>
+                <Text style={resultsStyles.practicedLabel}>
+                  {translate(practiceTime.estimated ? tKeys.estimatedPractice : tKeys.allTimePractice)}
+                </Text>
+                <Text style={[resultsStyles.practicedLabel, resultsStyles.practicedValue]}>
+                  {formatPracticeTime(practiceTime.seconds, translate)}
+                </Text>
+              </>
+            )}
+          </View>
+        </View>
+
+        {(blocked || saveFailed) && (
+          <Text accessibilityRole="alert" style={[styles.sectionSubtitle, { color: themeColors.error }]}>
+            {translate(blocked ? tKeys.progressBlocked : tKeys.progressNotSaved)}
           </Text>
-        </View>
+        )}
 
-        <View style={resultsStyles.statsRow}>
-          <View style={resultsStyles.statCard}>
-            <Text style={resultsStyles.statValue}>
-              {masterySummary.masteredGroups}
-              <Text style={resultsStyles.statDenominator}> / {masterySummary.totalGroups}</Text>
-            </Text>
-            <Text style={resultsStyles.statLabel}>
-              {translate(tKeys.pairsMastered)}
-            </Text>
+        {!masteryBlocked && (
+          <View style={resultsStyles.statsRow}>
+            <View style={resultsStyles.statCard}>
+              <Text style={resultsStyles.statValue}>
+                {masterySummary.masteredGroups}
+                <Text style={resultsStyles.statDenominator}> / {masterySummary.totalGroups}</Text>
+              </Text>
+              <Text style={resultsStyles.statLabel}>
+                {translate(tKeys.pairsMastered)}
+              </Text>
+            </View>
+            <View style={resultsStyles.statCard}>
+              <Text style={resultsStyles.statValue}>
+                {masterySummary.completedLevels}
+                <Text style={resultsStyles.statDenominator}> / {masterySummary.totalLevels}</Text>
+              </Text>
+              <Text style={resultsStyles.statLabel}>
+                {translate(tKeys.levelsCompleted)}
+              </Text>
+            </View>
           </View>
-          <View style={resultsStyles.statCard}>
-            <Text style={resultsStyles.statValue}>
-              {masterySummary.completedLevels}
-              <Text style={resultsStyles.statDenominator}> / {masterySummary.totalLevels}</Text>
-            </Text>
-            <Text style={resultsStyles.statLabel}>
-              {translate(tKeys.levelsCompleted)}
-            </Text>
-          </View>
-        </View>
+        )}
 
-        <View style={{ flex: 1, paddingHorizontal: 16 }}>
-          <FlashList
-            data={listData}
-            extraData={[progress, mastery, numColumns]}
-            keyExtractor={(item) => item.type === 'header' ? `header-${item.group}` : item.id}
-            renderItem={renderItem}
-            numColumns={numColumns}
-            key={numColumns.toString()} // Force re-render when columns change
-            contentContainerStyle={{ paddingBottom: 20 }}
-            overrideItemLayout={(layout, item) => { if (item.type === 'header') { layout.span = numColumns; } }}
-          />
-        </View>
+        {listData.length > 0 && (
+          <View style={{ flex: 1, paddingHorizontal: 16 }}>
+            <FlashList
+              data={listData}
+              extraData={[progress, mastery, numColumns]}
+              keyExtractor={(item) => item.type === 'header' ? `header-${item.group}` : item.id}
+              renderItem={renderItem}
+              numColumns={numColumns}
+              key={numColumns.toString()} // Force re-render when columns change
+              contentContainerStyle={{ paddingBottom: 20 }}
+              overrideItemLayout={(layout, item) => { if (item.type === 'header') { layout.span = numColumns; } }}
+            />
+          </View>
+        )}
       </View>
     </View>
   );
@@ -264,6 +303,7 @@ const createResultsStyles = (colors: ThemeColors) =>
       color: colors.text,
     },
     practicedLabel: {
+      textAlign: 'right',
       ...font('600'),
       fontSize: 12,
       color: colors.textSecondary,

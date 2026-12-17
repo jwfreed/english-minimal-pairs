@@ -16,6 +16,7 @@ import { tKeys } from '@/src/constants/translationKeys';
 import { formatTranslation } from '@/utils/formatTranslation';
 import {
   FINAL_PRACTICE_TIER,
+  completedTiersOf,
   isMasteredLevel,
   practiceTierOf,
 } from '@/src/domain/masteryLevel';
@@ -25,6 +26,8 @@ interface Props {
   masteryLevel: number;
   /** Compact mode for results list items */
   compact?: boolean;
+  /** Results distinguishes the active tier from completed tiers. */
+  showCompletedTiers?: boolean;
   /** Show leveling-criteria hint below the dots (practice screen only) */
   showCriteria?: boolean;
   /**
@@ -42,6 +45,7 @@ interface Props {
 export default function LevelIndicator({
   masteryLevel,
   compact = false,
+  showCompletedTiers = false,
   showCriteria = false,
   highlightCurrentTier = false,
   nextLevelProgress,
@@ -56,7 +60,7 @@ export default function LevelIndicator({
   const isMastered = isMasteredLevel(masteryLevel);
   const levelText = isMastered
     ? translate(tKeys.mastered)
-    : compact
+    : compact && !showCompletedTiers
       ? formatTranslation(translate(tKeys.levelCompact), { level: currentTier })
       : formatTranslation(translate(tKeys.levelProgress), {
           level: currentTier,
@@ -69,12 +73,13 @@ export default function LevelIndicator({
       : Math.round(Math.min(Math.max(nextLevelProgress, 0), 1) * 100);
 
   return (
-    <View style={styles.levelIndicatorRow}>
+    <View style={[styles.levelIndicatorRow, showCompletedTiers && { flexShrink: 1 }]}>
       <View>
         <View style={styles.levelDotsRow}>
           {Array.from({ length: FINAL_PRACTICE_TIER }, (_, i) => {
             const tier = i + 1;
-            const isFilled = tier <= currentTier;
+            const isFilled = tier <= (showCompletedTiers ? completedTiersOf(masteryLevel) : currentTier);
+            const isCurrent = showCompletedTiers && !isMastered && tier === currentTier;
             const isHighlighted =
               highlightCurrentTier && tier === currentTier;
             return (
@@ -87,6 +92,12 @@ export default function LevelIndicator({
                     height: compact ? 4 : 5,
                     borderRadius: 3,
                     backgroundColor: isFilled ? theme.accent : theme.track,
+                  },
+                  isCurrent && {
+                    height: 8,
+                    borderWidth: 1.5,
+                    borderColor: theme.accent,
+                    backgroundColor: 'transparent',
                   },
                   isHighlighted && !reduceMotion && levelPopAnimation,
                 ]}
@@ -117,6 +128,7 @@ export default function LevelIndicator({
         accessibilityLabel={levelText}
         style={[
           compact ? styles.levelLabelCompact : styles.levelLabel,
+          showCompletedTiers && { flexShrink: 1 },
           isMastered && { color: theme.success },
         ]}
       >

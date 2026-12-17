@@ -11,7 +11,7 @@ import React, {
 import {
   appendAttempt,
   saveAttempt,
-  getProgress,
+  getLiveProgress,
   clearProgress,
   applyProgressRecovery,
   getProgressPersistence,
@@ -59,7 +59,7 @@ export const PairProgressProvider = ({ children }: { children: ReactNode }) => {
   const loadProgress = useCallback(async () => {
     const generation = resetGeneration.current;
     try {
-      const storedProgress = await getProgress();
+      const storedProgress = await getLiveProgress();
       loadFailed.current = false;
       if (generation === resetGeneration.current) setProgress(storedProgress);
     } catch (err) {
@@ -94,17 +94,15 @@ export const PairProgressProvider = ({ children }: { children: ReactNode }) => {
         };
       });
 
-      saveAttempt(pairId, isCorrect, durationMin, newAttempt.timestamp).then(
-        () => {
+      saveAttempt(pairId, isCorrect, durationMin, newAttempt.timestamp)
+        .catch((err) => console.error('Failed to save attempt', err))
+        .then(() => {
           syncSaveState();
-          // Storage is readable again: show the history a failed load missed.
-          if (loadFailed.current) void loadProgress();
-        },
-        (err) => {
-          syncSaveState();
-          console.error('Failed to save attempt', err);
-        }
-      );
+          // Reads can recover even when the subsequent write fails.
+          if (loadFailed.current && getProgressPersistence().persistence !== 'blocked') {
+            void loadProgress();
+          }
+        });
       // The attempt is unsaved from this moment, not only once a write fails.
       syncSaveState();
     },
@@ -127,16 +125,17 @@ export const PairProgressProvider = ({ children }: { children: ReactNode }) => {
     syncSaveState();
   }, [syncSaveState]);
 
-  // The history on screen is already the readable entries plus this
-  // session's attempts — what storage holds once recovery and the pending
-  // attempts land — so it is not reloaded; only the save state is refreshed.
+  // A successful retry after a failed initial read must also restore the
+  // missing history. Otherwise the readable entries are already on screen.
   const prepareRecovery = useCallback(async () => {
     try {
-      return await prepareProgressRecovery();
+      const plan = await prepareProgressRecovery();
+      if (loadFailed.current) await loadProgress();
+      return plan;
     } finally {
       syncSaveState();
     }
-  }, [syncSaveState]);
+  }, [loadProgress, syncSaveState]);
 
   const applyRecovery = useCallback(
     async (plan: RecoveryPlan) => {

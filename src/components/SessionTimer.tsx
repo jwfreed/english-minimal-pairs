@@ -1,80 +1,19 @@
-// components/SessionTimer.tsx
-// -----------------------------------------------------------------------------
-// Tracks active practice time for the current session using AppState to detect
-// foreground / background transitions.  Automatically pauses after IDLE_TIMEOUT
-// seconds of no user interaction and resumes on the next touch / play / answer.
-// Persists today's total to AsyncStorage.
-// -----------------------------------------------------------------------------
 import React, { ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, AppState, AppStateStatus } from 'react-native';
 import Reanimated, { useReducedMotion } from 'react-native-reanimated';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useNavigation } from 'expo-router';
 import { useAppStyles } from '@/src/hooks/useAppStyles';
 import {
   barFillTransition,
   goalBarPulseAnimation,
   liveDotAnimation,
 } from '@/src/constants/motion';
-import {
-  SESSION_TIMER_CUMULATIVE_STORAGE_KEY,
-  SESSION_TIMER_STORAGE_KEY,
-  localDayKey,
-  parseStoredCumulativeTimerSeconds,
-  parseStoredSessionTimerSeconds,
-  serializeCumulativeTimerSeconds,
-  serializeSessionTimerSeconds,
-} from '@/src/domain/sessionTimerPersistence';
+import { localDayKey } from '@/src/domain/sessionTimerPersistence';
+import { daily, cumulative } from '@/src/storage/practiceTime';
 
 const DAILY_GOAL_MINUTES = 15;
-/** Pause the timer after this many seconds of inactivity */
-const IDLE_TIMEOUT_SEC = 120; // 2 minutes
-const IDLE_TIMEOUT_MS = IDLE_TIMEOUT_SEC * 1000;
-
-// One process-local target per timer. A remount can add time while an older
-// snapshot is saving. Never infer a zero base from a rejection or recompute a
-// delta from a write that might have committed before rejecting.
-function timerCounter(key: string) {
-  let queue = Promise.resolve();
-  let day = '';
-  let acknowledged: number | undefined;
-  let total = 0;
-
-  function sync(forDay: string, delta: number, save: boolean) {
-    if (day !== forDay) {
-      day = forDay;
-      acknowledged = undefined;
-      total = 0;
-    }
-    total += delta;
-    queue = queue.then(async () => {
-      if (day !== forDay) return;
-      if (acknowledged === undefined) {
-        const raw = await AsyncStorage.getItem(key);
-        if (day !== forDay) return;
-        acknowledged = forDay
-          ? parseStoredSessionTimerSeconds(raw, forDay)
-          : parseStoredCumulativeTimerSeconds(raw);
-        total += acknowledged;
-      }
-      if (!save || total === acknowledged) return;
-      const target = total;
-      await AsyncStorage.setItem(
-        key,
-        forDay
-          ? serializeSessionTimerSeconds(forDay, target)
-          : serializeCumulativeTimerSeconds(target)
-      );
-      if (day === forDay) acknowledged = target;
-    }).catch(() => {
-      // The next lifecycle event retries this key with its entire target.
-    });
-    return queue;
-  }
-  return { sync, seconds: (forDay: string) => day === forDay ? total : 0 };
-}
-
-const daily = timerCounter(SESSION_TIMER_STORAGE_KEY);
-const cumulative = timerCounter(SESSION_TIMER_CUMULATIVE_STORAGE_KEY);
+const IDLE_TIMEOUT_MS = 120_000;
+const CHECKPOINT_SECONDS = 15;
 
 function formatTime(seconds: number): string {
   const m = Math.floor(seconds / 60);
@@ -85,17 +24,6 @@ function formatTime(seconds: number): string {
 export interface SessionTimerHandle {
   /** Call this from the parent whenever the user does something (play, answer, scroll). */
   poke: () => void;
-}
-
-/** Read the cumulative all-time practice seconds from AsyncStorage. */
-export async function getCumulativeSeconds(): Promise<number> {
-  try {
-    const raw = await AsyncStorage.getItem(SESSION_TIMER_CUMULATIVE_STORAGE_KEY);
-    return parseStoredCumulativeTimerSeconds(raw);
-  } catch {
-    // ignore
-  }
-  return 0;
 }
 
 interface Props {
@@ -122,125 +50,120 @@ export default function SessionTimer({
   const accumulatedRef = useRef(0);
   const sessionStartRef = useRef(Date.now());
   const lastActivityRef = useRef(Date.now());
-  const pausedRef = useRef(false);
+  const navigation = useNavigation();
+  const foreground = useRef(AppState.currentState === 'active');
+  const pausedRef = useRef(true);
+  const [paused, setPaused] = useState(true);
   const contributedRef = useRef(0);
 
   // A counting window stays active until IDLE_TIMEOUT after the last activity
   // — exactly what the display counts — so pausing never takes time back.
-  const openWindowSec = useCallback((now: number) => {
+  const openWindowMs = useCallback((now: number) => {
     if (pausedRef.current) return 0;
     const activeUntil = Math.min(now, lastActivityRef.current + IDLE_TIMEOUT_MS);
-    return Math.max(0, Math.floor((activeUntil - sessionStartRef.current) / 1000));
+    return Math.max(0, activeUntil - sessionStartRef.current);
   }, []);
 
   const todayTotal = useCallback(
     (now: number) =>
-      daily.seconds(dayRef.current) + accumulatedRef.current + openWindowSec(now) - contributedRef.current,
-    [openWindowSec]
+      daily.seconds(dayRef.current) +
+      Math.floor((accumulatedRef.current + openWindowMs(now)) / 1000) - contributedRef.current,
+    [openWindowMs]
   );
 
   const pauseAt = useCallback(
     (now: number) => {
-      accumulatedRef.current += openWindowSec(now);
+      accumulatedRef.current += openWindowMs(now);
       pausedRef.current = true;
     },
-    [openWindowSec]
+    [openWindowMs]
   );
 
   const persistDay = useCallback((now: number) => {
-    const elapsed = accumulatedRef.current + openWindowSec(now);
+    const elapsed = Math.floor((accumulatedRef.current + openWindowMs(now)) / 1000);
     const delta = Math.max(0, elapsed - contributedRef.current);
     contributedRef.current += delta;
-    void daily.sync(dayRef.current, delta, true);
-    void cumulative.sync('', delta, true);
-  }, [openWindowSec]);
+    void daily.sync(dayRef.current, delta);
+    void cumulative.sync('', delta);
+  }, [openWindowMs]);
 
-  /** Applies idle pausing and local-midnight rollover as of `now`. */
-  const settle = useCallback(
-    (now: number) => {
-      if (!pausedRef.current && now - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
-        pauseAt(now);
-      }
-      const day = localDayKey(new Date(now));
-      if (day !== dayRef.current) {
-        // Close out the previous day, then start the new day from zero.
-        persistDay(now);
-        dayRef.current = day;
-        accumulatedRef.current = 0;
-        contributedRef.current = 0;
-        sessionStartRef.current = now;
-      }
-    },
-    [pauseAt, persistDay]
-  );
+  const settle = useCallback((now: number) => {
+    const date = new Date(now);
+    const day = localDayKey(date);
+    if (day !== dayRef.current) {
+      // A delayed tick can span midnight. Split the active interval there.
+      const midnight = date.setHours(0, 0, 0, 0);
+      persistDay(midnight);
+      dayRef.current = day;
+      accumulatedRef.current = 0;
+      contributedRef.current = 0;
+      sessionStartRef.current = Math.max(midnight, sessionStartRef.current);
+      void daily.sync(day);
+    }
+    if (!pausedRef.current && now - lastActivityRef.current >= IDLE_TIMEOUT_MS) {
+      pauseAt(now);
+      setPaused(true);
+      persistDay(now);
+    }
+  }, [pauseAt, persistDay]);
 
-  // Expose poke() so the parent can signal activity
   const poke = useCallback(() => {
+    if (!foreground.current || !navigation.isFocused()) return;
     const now = Date.now();
     settle(now);
     lastActivityRef.current = now;
     if (pausedRef.current) {
-      // Resume: start a new counting window from now
       pausedRef.current = false;
       sessionStartRef.current = now;
+      setPaused(false);
     }
-  }, [settle]);
+  }, [navigation, settle]);
 
   useEffect(() => {
-    if (timerRef) timerRef.current = { poke };
+    if (!timerRef) return;
+    timerRef.current = { poke };
+    return () => { timerRef.current = null; };
   }, [timerRef, poke]);
 
-  // A delayed cumulative read must never hold up the daily clock.
   useEffect(() => {
     let mounted = true;
     const day = dayRef.current;
-    void daily.sync(day, 0, false).then(() => {
+    void daily.sync(day).then(() => {
       if (mounted && dayRef.current === day) setElapsedToday(todayTotal(Date.now()));
     });
-    void cumulative.sync('', 0, false);
-    return () => { mounted = false; };
-  }, [todayTotal]);
+    void cumulative.sync('');
 
-  // Tick every second, respecting the idle timeout and local midnight
-  useEffect(() => {
+    const pause = () => {
+      const now = Date.now();
+      settle(now);
+      if (!pausedRef.current) pauseAt(now);
+      persistDay(now);
+      if (mounted) {
+        setPaused(true);
+        setElapsedToday(todayTotal(now));
+      }
+    };
+    const unsubscribe = navigation.addListener('blur', pause);
+    const sub = AppState.addEventListener('change', (state: AppStateStatus) => {
+      foreground.current = state === 'active';
+      if (!foreground.current) pause();
+      else settle(Date.now());
+    });
     const interval = setInterval(() => {
       const now = Date.now();
       settle(now);
+      const elapsed = Math.floor((accumulatedRef.current + openWindowMs(now)) / 1000);
+      if (elapsed - contributedRef.current >= CHECKPOINT_SECONDS) persistDay(now);
       setElapsedToday(todayTotal(now));
     }, 1000);
-    return () => clearInterval(interval);
-  }, [settle, todayTotal]);
-
-  // Persist helper
-  const persist = useCallback(() => {
-    const now = Date.now();
-    settle(now);
-    persistDay(now);
-  }, [persistDay, settle]);
-
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', (state: AppStateStatus) => {
-      const now = Date.now();
-      if (state === 'background' || state === 'inactive') {
-        // In-memory time stays authoritative for the day; no reload on return.
-        settle(now);
-        if (!pausedRef.current) pauseAt(now);
-        void persist();
-      } else if (state === 'active') {
-        settle(now);
-        lastActivityRef.current = now;
-        if (pausedRef.current) {
-          pausedRef.current = false;
-          sessionStartRef.current = now;
-        }
-        setElapsedToday(todayTotal(now));
-      }
-    });
     return () => {
-      persist();
+      mounted = false;
+      clearInterval(interval);
+      unsubscribe();
       sub.remove();
+      pause();
     };
-  }, [pauseAt, persist, settle, todayTotal]);
+  }, [navigation, openWindowMs, pauseAt, persistDay, settle, todayTotal]);
 
   const goalSeconds = DAILY_GOAL_MINUTES * 60;
   const progress = Math.min(elapsedToday / goalSeconds, 1);
@@ -252,13 +175,13 @@ export default function SessionTimer({
         <View style={styles.practiceHeaderActions}>
           <View style={styles.sessionTimerRow}>
             <Reanimated.View
-              style={[styles.sessionTimerDot, !reduceMotion && liveDotAnimation]}
+              style={[styles.sessionTimerDot, !paused && !reduceMotion && liveDotAnimation]}
             />
             <Text style={styles.sessionTimerText}>
               {formatTime(elapsedToday)}
             </Text>
             <Text style={styles.sessionTimerGoal}>
-              / {DAILY_GOAL_MINUTES}:00{pausedRef.current ? '  ⏸' : ''}
+              / {DAILY_GOAL_MINUTES}:00{paused ? '  ⏸' : ''}
             </Text>
           </View>
           {trailing}

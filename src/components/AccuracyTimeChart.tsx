@@ -19,52 +19,49 @@ export default function AccuracyTimeChart({ practiceData }: Props) {
   const { translate } = useLanguage();
   const [chartWidth, setChartWidth] = useState(0);
 
-  const themeColors = {
-    background: useThemeColor({}, 'background'),
-    text: useThemeColor({}, 'text'),
-    success: useThemeColor({}, 'success'),
-    error: useThemeColor({}, 'error'),
-    primaryText: useThemeColor({}, 'primaryText'),
-    surface: useThemeColor({}, 'surface'),
-    hairline: useThemeColor({}, 'hairline'),
-    buttonText: useThemeColor({}, 'buttonText'),
-    cardBackground: useThemeColor({}, 'cardBackground'),
-    shadow: useThemeColor({}, 'shadow'),
-    icon: useThemeColor({}, 'icon'),
-  };
-
-  const smoothedData = useMemo(() => {
-    return practiceData.map((point, i, arr) => {
-      const window = arr.slice(Math.max(0, i - 2), i + 1);
-      const avg =
-        window.reduce((sum, p) => sum + p.accuracy, 0) / window.length;
-      return avg;
-    });
-  }, [practiceData]);
+  const text = useThemeColor({}, 'text');
+  const primaryText = useThemeColor({}, 'primaryText');
+  const surface = useThemeColor({}, 'surface');
+  const hairline = useThemeColor({}, 'hairline');
 
   const chartData = useMemo(
     () => ({
-      labels: practiceData.map((_, i) => (i % 5 === 0 ? String(i + 1) : '')),
+      labels: practiceData.map((_, index) =>
+        index === 0 || index === Math.floor(practiceData.length / 2) || index === practiceData.length - 1
+          ? String(index + 1)
+          : ''
+      ),
       datasets: [
         {
-          data: smoothedData.map((v) => v * 100),
+          data: practiceData.map(point => point.accuracy * 100),
           strokeWidth: 2,
-          color: () => themeColors.primaryText,
+          color: () => primaryText,
         },
       ],
     }),
-    [practiceData, smoothedData, themeColors.primaryText]
+    [practiceData, primaryText]
   );
 
   return (
-    <View onLayout={(event: LayoutChangeEvent) => setChartWidth(event.nativeEvent.layout.width)}>
+    <View
+      accessible
+      accessibilityRole="image"
+      accessibilityLabel={translate(tKeys.accuracyTrend)}
+      accessibilityValue={{
+        text: chartData.labels
+          .map((label, index) => label && `${label}: ${Math.round(chartData.datasets[0].data[index])}%`)
+          .filter(Boolean)
+          .join(', '),
+      }}
+      onLayout={(event: LayoutChangeEvent) => setChartWidth(event.nativeEvent.layout.width)}
+    >
       <Text
         style={{
           ...font('600'),
           fontSize: 14,
           marginTop: 14,
           marginBottom: 4,
-          color: themeColors.text,
+          color: text,
         }}
       >
         {translate(tKeys.accuracyTrend)}
@@ -73,31 +70,28 @@ export default function AccuracyTimeChart({ practiceData }: Props) {
         <LineChart
           data={chartData}
           width={chartWidth}
-          height={160}
+          height={132}
           chartConfig={{
-            backgroundGradientFrom: themeColors.surface,
-            backgroundGradientTo: themeColors.surface,
-            color: () => themeColors.primaryText,
-            labelColor: () => themeColors.text,
-            propsForDots: {
-              r: '1',
-              strokeWidth: '1',
-              stroke: themeColors.primaryText,
-            },
-            propsForBackgroundLines: { stroke: themeColors.hairline },
+            backgroundGradientFrom: surface,
+            backgroundGradientTo: surface,
+            color: () => primaryText,
+            labelColor: () => text,
+            propsForVerticalLabels: { textAnchor: 'end' },
+            propsForBackgroundLines: { stroke: hairline },
             decimalPlaces: 0,
           }}
-          yAxisSuffix=""
-          withDots={true}
-          withShadow={true}
+          yAxisSuffix="%"
+          withDots={false}
+          withShadow={false}
           withInnerLines={true}
           withOuterLines={false}
-          bezier
+          withVerticalLines={false}
           fromZero
+          xLabelsOffset={-8}
           yLabelsOffset={10}
-          yAxisInterval={0.1}
-          segments={5}
-          style={{ marginVertical: 8, borderRadius: 8 }}
+          fromNumber={100}
+          segments={2}
+          style={{ marginVertical: 8, paddingTop: 12, borderRadius: 8 }}
         />
       )}
     </View>

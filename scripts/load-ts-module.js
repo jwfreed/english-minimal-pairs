@@ -19,12 +19,13 @@ function loadTsModule(
   entryPath,
   cache = new Map(),
   moduleMocks = {},
-  contextGlobals = {}
+  contextGlobals = {},
+  entrySource
 ) {
   const resolvedEntry = /\.tsx?$/.test(entryPath) ? entryPath : `${entryPath}.ts`;
   if (cache.has(resolvedEntry)) return cache.get(resolvedEntry).exports;
 
-  const source = fs.readFileSync(resolvedEntry, 'utf8');
+  const source = entrySource ?? fs.readFileSync(resolvedEntry, 'utf8');
   const output = ts.transpileModule(source, {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,

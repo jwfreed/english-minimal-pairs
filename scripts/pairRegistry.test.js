@@ -39,6 +39,8 @@ for (const row of mapping.pairAssignments) {
   assert.equal(identity.languageId, row.languageId);
   assert.equal(identity.contrastId, row.contrastId);
 }
+assert.equal(pairRegistry.resolvePairId('中文__vW__wheel_veal'), 'pair.mandarin.0022');
+assert.equal(pairRegistry.resolvePairId('中文__vW__wiper_viper'), 'pair.mandarin.0023');
 assert.equal(pairRegistry.resolvePairId('Español__iVsI__ship_sheep'), undefined);
 assert.notEqual(pairRegistry.resolvePairId('日本語__iVsI__sheep_ship'),
   pairRegistry.resolvePairId('Español__iVsI__sheep_ship'));

@@ -1,5 +1,18 @@
 # English Minimal Pairs
 
+<!-- ICM kit: start -->
+## How to load context (ICM) — read first
+
+Do NOT explore the whole repo. Read `_icm/ROUTER.md` first; it picks ONE stage
+and ONE domain folder. Load only the files those CONTEXT.md files list, and note
+on `_icm/board.md` before widening scope. This repo is shared with Claude:
+follow `_icm/PROTOCOL.md` for claiming, handoffs and cross-review, and
+`_icm/ROUTING.md` for model choice. For routine work, the domain CONTEXT.md
+"Key files" list is what "inspect before modifying" means. Architecture
+changes still follow the authority documents named below.
+<!-- ICM kit: end -->
+
+
 This repository is the primary Soundwise product application.
 
 ## Architecture authority

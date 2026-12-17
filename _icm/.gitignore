@@ -1,0 +1,4 @@
+reviews/*
+!reviews/TEMPLATE.md
+handoffs/*
+!handoffs/TEMPLATE.md

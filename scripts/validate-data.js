@@ -518,6 +518,8 @@ function runCli() {
     process.exit(1);
   }
 
+  // Check stable IDs and ownership against the released legacy-key ledger.
+  loadTsModule(path.join(PROJECT_ROOT, 'src/domain/compatibility/pairRegistry.ts'));
   console.log(`\nDataset validation passed for ${result.summaries.length} categories.`);
 }
 

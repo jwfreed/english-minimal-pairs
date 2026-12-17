@@ -5,6 +5,7 @@
 // -----------------------------------------------------------------------------
 
 // import english from './minimalPairs/english'; // TODO: Add English pairs
+import type { PairId } from '@/src/domain/identity';
 import arabic from './minimalPairs/arabic';
 import cantonese from './minimalPairs/cantonese';
 import farsi from './minimalPairs/farsi';
@@ -25,6 +26,7 @@ export type Difficulty = 1 | 2 | 3 | 4 | 5 | 6;
 export type Position = 'initial' | 'medial' | 'final';
 
 export interface Pair {
+  readonly pairId: PairId;
   word1: string;
   word2: string;
   ipa1: string;

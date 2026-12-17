@@ -7,6 +7,7 @@ import {
 import { LANGUAGE_IDS } from '@/src/domain/language/language';
 
 const pair: Pair = {
+  pairId: definePairId('pair.japanese.0002'),
   word1: 'right',
   word2: 'light',
   ipa1: '/raɪt/',

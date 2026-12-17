@@ -1,14 +1,13 @@
-import { historicalIdentityMapping } from '@/src/domain/compatibility/historicalIdentityMapping';
+import { pairRegistry } from '@/src/domain/compatibility/pairRegistry';
 import { pruneAttemptHistory, validPairAttempts, type PairStats } from '@/src/storage/progressStorage';
-import { buildPairId } from '@/utils/idHelpers';
 
 /** Read-only view keyed like the current inventory. Only exact pair aliases qualify. */
 export function resultsPairProgress(progress: Record<string, PairStats>) {
   const rows: Record<string, PairStats> = {};
   for (const [key, stats] of Object.entries(progress)) {
-    const reference = historicalIdentityMapping.resolvePairProgressKey(key)?.pairReference;
-    if (!reference) continue;
-    const id = buildPairId(reference.pair, reference.currentCategoryLabel);
+    const pairId = pairRegistry.resolvePairId(key);
+    const id = pairId && pairRegistry.getById(pairId)?.currentKey;
+    if (!id) continue;
     const existing = rows[id];
     if (!existing) {
       rows[id] = stats;

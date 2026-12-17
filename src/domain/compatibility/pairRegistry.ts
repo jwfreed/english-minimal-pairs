@@ -22,6 +22,7 @@ interface PairIdentity {
   readonly contrastId: ContrastId | null;
   /** Absent for an explicitly retired example. Its ID and keys stay reserved. */
   readonly pair?: Pair;
+  readonly currentKey?: string;
 }
 
 export function createPairRegistry(
@@ -76,8 +77,10 @@ export function createPairRegistry(
     }
     bind(row.legacyPairProgressKey, row.pairId);
   }
-  for (const { pairId, pairReference, languageId, contrastId } of current) {
-    byId.set(pairId, Object.freeze({ pairId, languageId, contrastId, pair: pairReference.pair }));
+  for (const { pairId, pairReference, languageId, contrastId, legacyPairProgressKey } of current) {
+    byId.set(pairId, Object.freeze({
+      pairId, languageId, contrastId, pair: pairReference.pair, currentKey: legacyPairProgressKey,
+    }));
   }
   for (const { pairId, pair } of byId.values()) {
     if (!pair && !retiredIds.has(pairId)) throw new Error(`Missing active pair: ${pairId}`);

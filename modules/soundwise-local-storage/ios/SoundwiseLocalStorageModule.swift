@@ -33,12 +33,3 @@ public final class SoundwiseBackupSubscriber: ExpoAppDelegateSubscriber {
     protectExisting()
   }
 }
-
-public final class SoundwiseLocalStorageModule: Module {
-  public func definition() -> ModuleDefinition {
-    Name("SoundwiseLocalStorage")
-    AsyncFunction("prepareLedgerDirectory") { () throws -> String in
-      try directories().prepareLedgerDirectory()
-    }
-  }
-}

@@ -16,6 +16,8 @@ struct DirectoryTests {
     let empty = try files.contentsOfDirectory(atPath: docs.path)
     precondition(empty.isEmpty)
     let existing = [
+      docs.appendingPathComponent("SQLite"),
+      support.appendingPathComponent("test.app/SoundwiseLedger"),
       docs.appendingPathComponent("RCTAsyncLocalStorage"),
       docs.appendingPathComponent("RNCAsyncLocalStorage_V1"),
       docs.appendingPathComponent("RCTAsyncLocalStorage_V1"),
@@ -34,23 +36,6 @@ struct DirectoryTests {
       let saved = try Data(contentsOf: directory.appendingPathComponent("manifest.json"))
       precondition(saved == bytes)
     }
-    let ledger = try paths.prepareLedgerDirectory()
-    precondition(ledger == support.appendingPathComponent("test.app/SoundwiseLedger").path)
-    let flag = try URL(fileURLWithPath: ledger).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
-    precondition(flag == true)
-    try files.removeItem(atPath: ledger)
-    let reopened = try paths.prepareLedgerDirectory()
-    precondition(reopened == ledger)
-    let old = docs.appendingPathComponent("SQLite")
-    try files.createDirectory(at: old, withIntermediateDirectories: true)
-    let wal = old.appendingPathComponent("pair-practice-time.db-wal")
-    try bytes.write(to: wal)
-    do {
-      _ = try paths.prepareLedgerDirectory()
-      preconditionFailure("orphaned ledger must block a fresh database")
-    } catch CocoaError.fileWriteFileExists {}
-    let saved = try Data(contentsOf: wal)
-    precondition(saved == bytes)
-    print("ok - protected history in place and verified ledger exclusions")
+    print("ok - protected existing learner directories in place")
   }
 }

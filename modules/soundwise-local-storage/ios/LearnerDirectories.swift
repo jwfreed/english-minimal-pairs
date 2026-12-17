@@ -45,17 +45,4 @@ struct LearnerDirectories {
     }
     if failures { throw CocoaError(.fileWriteUnknown) }
   }
-
-  func prepareLedgerDirectory() throws -> String {
-    try protectExisting()
-    let files = FileManager.default
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-      if files.fileExists(atPath: previousSQLite.appendingPathComponent("pair-practice-time.db" + suffix).path) {
-        throw CocoaError(.fileWriteFileExists)
-      }
-    }
-    try files.createDirectory(at: ledger, withIntermediateDirectories: true)
-    try exclude(ledger)
-    return ledger.path
-  }
 }

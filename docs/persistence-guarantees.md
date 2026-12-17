@@ -12,17 +12,13 @@ moved or rewritten. Local recovery records remain in AsyncStorage.
 
 - Android disables backup in the manifest. The config plugin excludes app
   data from legacy backup, cloud backup, device transfer and cross-platform
-  transfer. The isolated ledger uses a child of `noBackupFilesDir`.
+  transfer.
 - iOS explicitly enables AsyncStorage's exclusion flag. A launch and
   foreground subscriber checks existing current and historical folders and
   sets the Foundation exclusion attribute in place. Failure logs a generic
   warning and retries on foreground. Existing history remains accessible.
-- Before each ledger open, the local Expo module provides the protected
-  directory. iOS verifies the exclusion on the dedicated Application Support
-  directory. Keep the database, WAL and other sidecars together. If protection
-  fails or the former default location contains ledger files, opening fails
-  without creating a replacement database. Review any such files separately.
-  No production caller opens the ledger.
+  Existing experimental database directories are also excluded in place.
+  The app does not create or open a per-pair ledger.
 
 Backup exclusions cannot recall prior backups. Older binaries can re-enable
 backup on rollback. Platform handling, device transfers and backups made

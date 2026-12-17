@@ -249,7 +249,7 @@ module.exports = (async () => {
     await restarted.unmount();
   });
 
-  await runTest('an existing cumulative value wins even when zero and history exists', async () => {
+  await runTest('unmarked legacy totals remain authoritative but are labeled estimated', async () => {
     for (const seconds of [0, 7200]) {
       const env = createEnvironment(bangkok(2026, 9, 29, 10));
       env.storage.values.set('@sessionTimerCumulative', String(seconds));
@@ -258,9 +258,39 @@ module.exports = (async () => {
       }));
       const timer = await mountTimer(env);
       assert.equal(timer.snapshot().seconds, seconds);
-      assert.equal(timer.snapshot().estimated, false);
+      assert.equal(timer.snapshot().estimated, true);
       await timer.unmount();
     }
+  });
+
+  await runTest('zero-duration history stays estimated after new practice and restart', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 29, 10));
+    env.storage.values.set('@pairProgress_v2', JSON.stringify({
+      a: { attempts: [{ timestamp: 1, durationMin: 0, isCorrect: true }] },
+    }));
+    const timer = await mountTimer(env);
+    assert.equal(timer.snapshot().seconds, 0);
+    assert.equal(timer.snapshot().estimated, true);
+    timer.poke();
+    await timer.tick(6);
+    await timer.unmount();
+    const restarted = await mountTimer(createEnvironment(env.now, env.storage));
+    assert.equal(restarted.snapshot().seconds, 6);
+    assert.equal(restarted.snapshot().estimated, true);
+    await restarted.unmount();
+  });
+
+  await runTest('a timer started with empty history remains measured on restart', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 29, 10));
+    const timer = await mountTimer(env);
+    assert.equal(timer.snapshot().estimated, false);
+    timer.poke();
+    await timer.tick(6);
+    await timer.unmount();
+    const restarted = await mountTimer(createEnvironment(env.now, env.storage));
+    assert.equal(restarted.snapshot().seconds, 6);
+    assert.equal(restarted.snapshot().estimated, false);
+    await restarted.unmount();
   });
 
   await runTest('malformed cumulative storage is unavailable and preserved until readable', async () => {

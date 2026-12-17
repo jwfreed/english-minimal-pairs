@@ -21,7 +21,8 @@ async function cumulativeBase(raw: string | null) {
   if (raw !== null) {
     const seconds = parseStoredCumulativeTimerSeconds(raw, -1);
     if (!Number.isSafeInteger(seconds) || seconds < 0) throw new Error('Invalid practice time');
-    const estimated = await AsyncStorage.getItem(ESTIMATED_KEY) === '1';
+    // Older builds could start counting after the learner had already practiced.
+    const estimated = await AsyncStorage.getItem(ESTIMATED_KEY) !== '0';
     return { seconds, estimated };
   }
 
@@ -29,17 +30,21 @@ async function cumulativeBase(raw: string | null) {
   const { progress, intact } = inspectStoredProgress(history);
   if (!intact || history === '') throw new Error('Unreadable practice history');
   let milliseconds = 0;
+  let estimated = false;
   for (const { attempts } of Object.values(progress)) {
-    milliseconds += estimateActivePracticeTime(
-      attempts.filter(attempt => attempt?.timestamp < startedAt)
-    );
+    const prior = attempts.filter(attempt => attempt?.timestamp < startedAt);
+    // Even zero-duration or unreadable attempts are evidence of earlier practice.
+    if (prior.length || attempts.some(attempt => !Number.isFinite(attempt?.timestamp))) {
+      estimated = true;
+    }
+    milliseconds += estimateActivePracticeTime(prior);
   }
   const seconds = milliseconds > 0 ? Math.max(1, Math.round(milliseconds / 1000)) : 0;
   if (!Number.isSafeInteger(seconds)) throw new Error('Invalid practice history duration');
   // Mark the estimate first so even a lost write acknowledgement cannot
   // turn an estimated baseline into an apparently exact total on restart.
-  if (milliseconds > 0) await AsyncStorage.setItem(ESTIMATED_KEY, '1');
-  return { seconds, estimated: milliseconds > 0 };
+  if (estimated) await AsyncStorage.setItem(ESTIMATED_KEY, '1');
+  return { seconds, estimated };
 }
 
 interface TimerSnapshot {
@@ -99,6 +104,11 @@ function timerCounter(key: string) {
           ? serializeSessionTimerSeconds(forDay, target)
           : serializeCumulativeTimerSeconds(target)
       );
+      // Mark a clean start only after its first total lands. An interrupted
+      // write leaves an unmarked total, which is conservatively estimated.
+      if (!forDay && !estimated && acknowledged === 0) {
+        await AsyncStorage.setItem(ESTIMATED_KEY, '0');
+      }
       if (day === forDay) {
         acknowledged = target;
         publish(false);

@@ -195,8 +195,8 @@ runTest('Results derivations never throw on malformed entries and count only val
   assert.strictEqual(estimateActivePracticeTime(mixed), 0.75 * 60000);
   assert.strictEqual(getWeightedAccuracy(mixed), 0.5);
   assert.deepStrictEqual(plain(getAccuracyAndTimeOverTime(mixed)), [
-    { accuracy: 1, timestamp: 1000 },
-    { accuracy: 0.5, timestamp: 2000 },
+    { accuracy: 1, correct: 1, total: 1, timestamp: 1000 },
+    { accuracy: 0.5, correct: 1, total: 2, timestamp: 2000 },
   ]);
   for (const entry of MALFORMED_ENTRIES) {
     assert.strictEqual(estimateActivePracticeTime([entry]), 0);

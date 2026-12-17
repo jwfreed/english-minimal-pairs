@@ -7,6 +7,7 @@ import type { Contrast } from '@/src/domain/contrast/contrast';
 import {
   type ContrastId,
   type LanguageId,
+  type PairId,
 } from '@/src/domain/identity';
 import {
   LANGUAGE_IDS,
@@ -37,6 +38,7 @@ export interface LegacyPairDatasetReference {
 }
 
 export interface HistoricalPairAssignment {
+  readonly pairId: PairId;
   readonly legacyPairProgressKey: string;
   readonly historicalCategoryLabel: string;
   readonly languageId: LanguageId;
@@ -516,6 +518,9 @@ export function validateHistoricalIdentityAssignments({
         assignment.pairReference.pair.group
       )
     );
+    if (assignment.pairId !== assignment.pairReference.pair.pairId) {
+      errors.push(`Pair identity mismatch for "${assignment.legacyPairProgressKey}"`);
+    }
     const expectedKey = buildPairId(
       assignment.pairReference.pair,
       assignment.historicalCategoryLabel
@@ -603,6 +608,7 @@ export function createHistoricalIdentityMapping({
       if (!contrast) continue;
 
       pairAssignments.push({
+        pairId: pair.pairId,
         legacyPairProgressKey: buildPairId(
           pair,
           labelAssignment.historicalCategoryLabel

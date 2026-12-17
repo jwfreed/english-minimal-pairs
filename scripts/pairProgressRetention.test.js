@@ -297,6 +297,21 @@ module.exports = (async () => {
 
   const ATTEMPT = { isCorrect: true, timestamp: 1, durationMin: 0.01 };
 
+  await runTest('a recovered read shows saved and pending answers even if writing fails', async () => {
+    const storage = createStorage({
+      '@pairProgress_v2': JSON.stringify({ a: { attempts: [ATTEMPT] } }),
+    });
+    storage.failReads = 1;
+    const view = await mount(loadModules(storage));
+    assert.strictEqual(view.latest.persistence, 'blocked');
+    storage.failWrites = Infinity;
+    await record(view, 'a', 1);
+    assert.strictEqual(view.latest.progress.a.attempts.length, 2);
+    assert.strictEqual(view.latest.saveNeedsAttention, true);
+    assert.strictEqual(view.latest.persistence, 'pending');
+    view.unmount();
+  });
+
   await runTest('history with an invalid entry keeps valid pairs readable and is never rewritten', async () => {
     for (const stored of [
       { 'rL:rock:lock': { attempts: [ATTEMPT] }, 'bV:ban:van': { attempts: 'x' } },
@@ -470,6 +485,29 @@ module.exports = (async () => {
     await flush();
     assert.strictEqual(view.latest.persistence, 'saved');
     view.unmount();
+  });
+
+  await runTest('answers during initial load survive hydration and restart exactly once', async () => {
+    const storage = createStorage({
+      '@pairProgress_v2': JSON.stringify({ a: { attempts: [ATTEMPT] } }),
+    });
+    storage.holdReads = true;
+    const modules = loadModules(storage);
+    const view = await mount(modules);
+    await record(view, 'a', 2);
+    await record(view, 'b', 1);
+    storage.holdReads = false;
+    storage.heldReads.splice(0).forEach((release) => release());
+    await flush();
+
+    assert.strictEqual(view.latest.progress.a.attempts.length, 3);
+    assert.strictEqual(view.latest.progress.b.attempts.length, 1);
+    const persisted = JSON.parse(storage.values.get('@pairProgress_v2'));
+    assert.deepStrictEqual(plain(view.latest.progress), persisted);
+    view.unmount();
+    const restarted = await mount(loadModules(storage));
+    assert.deepStrictEqual(plain(restarted.latest.progress), persisted);
+    restarted.unmount();
   });
 
   await runTest('a load issued before a reset cannot bring the cleared history back on screen', async () => {

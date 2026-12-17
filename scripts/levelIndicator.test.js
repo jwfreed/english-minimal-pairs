@@ -94,6 +94,31 @@ try {
     });
   });
 
+  runTest('Results outlines the active tier and fills only completed tiers', () => {
+    for (const level of [1, 4, 6, 7]) {
+      let root;
+      TestRenderer.act(() => {
+        root = TestRenderer.create(React.createElement(LevelIndicator, {
+          masteryLevel: level, compact: true, showCompletedTiers: true,
+        }));
+      });
+      const segments = root.root.findAllByType('ReanimatedView');
+      assert.strictEqual(segments.length, 6);
+      segments.forEach((segment, index) => {
+        const style = Object.assign({}, ...segment.props.style);
+        if (index + 1 < level) assert.strictEqual(style.backgroundColor, 'accent');
+        else if (index + 1 === level) {
+          assert.strictEqual(style.backgroundColor, 'transparent');
+          assert.ok(style.borderWidth > 0);
+          assert.strictEqual(style.borderColor, 'accent');
+        } else assert.strictEqual(style.backgroundColor, 'grey');
+      });
+      const label = root.root.findByType('Text').props.accessibilityLabel;
+      assert.strictEqual(label, level === 7 ? 'Contrast mastered' : `Level ${level} of 6`);
+      TestRenderer.act(() => root.unmount());
+    }
+  });
+
   runTest('the next-level bar reports progress on the practice indicator only', () => {
     const bar = (props) => {
       let root;

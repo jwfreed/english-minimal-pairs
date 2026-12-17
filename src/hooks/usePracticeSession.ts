@@ -512,6 +512,7 @@ export function usePracticeSession({
   const handleCompareWord = useCallback(
     async (idx: 0 | 1) => {
       if (!audioModeReady) return;
+      timerRef.current?.poke();
       try {
         await play(idx);
       } catch (error) {

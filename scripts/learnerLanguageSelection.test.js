@@ -476,8 +476,11 @@ module.exports = (async () => {
     assert.ok(has('PlacementTest'));
     TestRenderer.act(() => root.unmount());
   });
-  await runTest('Results shows no inventory until the learner language is resolved', async () => {
+  await runTest('Results distinguishes unresolved language, loading, blocked reads and failed saves', async () => {
     const masteryReads = [];
+    let history = { progress: {} };
+    let masteryState = {};
+    let clock = { seconds: 65 };
     let language = { learnerLanguageStatus: 'loading' };
     let category = { categoryIndex: 0, isCategoryResolved: false };
     const thai = minimalPairs.findIndex((candidate) => candidate.category === 'ภาษาไทย');
@@ -493,7 +496,7 @@ module.exports = (async () => {
         },
         '@shopify/flash-list': { FlashList: 'FlashList' },
         'expo-router': { useNavigation: () => ({ addListener: () => () => {} }) },
-        '@/src/context/PairProgressContext': { usePairProgress: () => ({ progress: {} }) },
+        '@/src/context/PairProgressContext': { usePairProgress: () => history },
         '@/src/context/theme': { useAllThemeColors: () => new Proxy({}, { get: () => '#000000' }) },
         '@/src/hooks/useAppStyles': { useAppStyles: () => new Proxy({}, { get: () => ({}) }) },
         '@/src/constants/styles': {
@@ -507,11 +510,14 @@ module.exports = (async () => {
         '@/src/context/CategoryContext': { useCategory: () => category },
         '@/src/components/PairItem': { __esModule: true, default: 'PairItem' },
         '@/src/components/LevelIndicator': { __esModule: true, default: 'LevelIndicator' },
-        '@/src/storage/progressStorage': { estimateActivePracticeTime: () => 0 },
+        '@react-native-async-storage/async-storage': {},
+        '@/src/storage/practiceTime': {
+          cumulative: { snapshot: () => clock, subscribe: () => () => {}, sync: () => {} },
+        },
         '@/src/hooks/useContrastPairs': {
           useContrastPairs: (pairs, categoryKey) => {
             masteryReads.push([pairs.length, categoryKey]);
-            return { mastery: {}, refresh: () => {} };
+            return { mastery: {}, refresh: () => {}, ...masteryState };
           },
         },
       }
@@ -542,6 +548,66 @@ module.exports = (async () => {
     assert.strictEqual(root.root.findAllByType('FlashList').length, 1);
     assert.deepStrictEqual(masteryReads.at(-1), [minimalPairs[thai].pairs.length, 'ภาษาไทย']);
     assert.ok(!texts().includes('chooseLearnerLanguage'));
+    history = { progress: {}, isLoading: true };
+    render();
+    assert.ok(texts().includes('loading'));
+    assert.ok(!texts().includes('allTimePractice'));
+
+    history = { progress: {}, persistence: 'blocked', saveNeedsAttention: true };
+    render();
+    assert.ok(texts().includes('progressBlocked'));
+    assert.ok(texts().includes('1 min 5 sec'), 'timer is independent of blocked pair history');
+    clock = { failed: true };
+    render();
+    assert.ok(texts().includes('timeUnavailable'));
+    clock = { seconds: 600, estimated: true };
+    render();
+    assert.ok(texts().some(text => text.includes('estimatedPractice')));
+    clock = { seconds: 600, failed: true };
+    assert.strictEqual(root.root.findAllByType('FlashList').length, 0);
+
+    const pair = minimalPairs[thai].pairs[0];
+    const { buildPairId } = loadTsModule(path.join(ROOT, 'utils/idHelpers.ts'));
+    const key = buildPairId(pair, 'ภาษาไทย');
+    const attempts = [{ timestamp: 1, isCorrect: true, durationMin: 0.1 }];
+    history = { ...history, progress: { [key]: { attempts } } };
+    render();
+    assert.deepStrictEqual(Array.from(root.root.findByType('FlashList').props.data, item => item.id), [key]);
+
+    history = { progress: {}, persistence: 'saved' };
+    render();
+    assert.ok(texts().includes('progressNotSaved'));
+    assert.ok(texts().includes('10 min'));
+    clock = { seconds: 600 };
+    history = { progress: {}, persistence: 'pending', saveNeedsAttention: false };
+    render();
+    assert.ok(!texts().includes('progressNotSaved'));
+    history = { ...history, saveNeedsAttention: true };
+    render();
+    assert.ok(texts().includes('progressNotSaved'));
+    assert.strictEqual(root.root.findAllByType('FlashList').length, 1);
+
+    history = { progress: {}, persistence: 'saved' };
+    masteryState = { persistence: 'blocked', saveNeedsAttention: true };
+    render();
+    assert.ok(texts().includes('progressBlocked'));
+    assert.ok(!texts().includes('pairsMastered'));
+    masteryState = {};
+    render();
+    assert.ok(!texts().includes('progressBlocked'));
+    assert.ok(texts().includes('pairsMastered'));
+
+    const spanish = minimalPairs.findIndex(entry => entry.category === 'Español');
+    category = { categoryIndex: spanish, isCategoryResolved: true };
+    const example = minimalPairs[spanish].pairs[0];
+    history = { progress: { [buildPairId(example, 'idioma español')]: { attempts } } };
+    render();
+    const list = root.root.findByType('FlashList').props;
+    const header = list.data.find(item => item.type === 'header');
+    const indicator = list.renderItem({ item: header }).props.children[1];
+    assert.strictEqual(indicator.props.showCompletedTiers, true);
+    const row = list.data.find(item => item.id === buildPairId(example, 'Español'));
+    assert.deepStrictEqual(list.renderItem({ item: row }).props.children.props.stats.attempts, attempts);
     TestRenderer.act(() => root.unmount());
   });
 })().finally(() => {

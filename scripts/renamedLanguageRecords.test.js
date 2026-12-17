@@ -86,7 +86,33 @@ module.exports = (async () => {
     }
   });
 
-  await runTest('old-label attempt history is attributed to its contrast but is not found by the Results lookup', () => {
+  const { resultsPairProgress } = loadTsModule(
+    path.join(ROOT, 'src/domain/resultsPairProgress.ts'),
+    cache,
+    { '@react-native-async-storage/async-storage': {} }
+  );
+
+  await runTest('Results merges explicitly released word orders without rewriting history', () => {
+    const { RETIRED_PAIRS } = loadTsModule(
+      path.join(ROOT, 'src/domain/compatibility/releasedPairs.ts'), cache
+    );
+    const newer = { ...ATTEMPT, timestamp: ATTEMPT.timestamp + 1 };
+    const history = {
+      '中文__vW__veal_wheel': { attempts: [newer] },
+      '中文__vW__wheel_veal': { attempts: [ATTEMPT] },
+      '中文__vW__wiper_viper': { attempts: [ATTEMPT] },
+      'Español__iVsI__ship_sheep': { attempts: [ATTEMPT] },
+      [RETIRED_PAIRS[0][2]]: { attempts: [ATTEMPT] },
+    };
+    const before = JSON.stringify(history);
+    assert.deepStrictEqual(plain(resultsPairProgress(history)), {
+      '中文__vW__veal_wheel': { attempts: [ATTEMPT, newer] },
+      '中文__vW__viper_wiper': { attempts: [ATTEMPT] },
+    });
+    assert.equal(JSON.stringify(history), before);
+  });
+
+  await runTest('Results includes historical attempts once under the matching current pair', () => {
     for (const [oldLabel, newLabel] of RENAMES) {
       const category = minimalPairs.find((entry) => entry.category === newLabel);
       const pair = category.pairs[0];
@@ -95,8 +121,13 @@ module.exports = (async () => {
       assert.notStrictEqual(oldKey, newKey);
 
       const progress = { [oldKey]: { attempts: [ATTEMPT] } };
-      // Results looks rows up by the current label's pair ID.
-      assert.strictEqual(progress[newKey], undefined);
+      assert.deepStrictEqual(plain(resultsPairProgress(progress)[newKey]), { attempts: [ATTEMPT] });
+      const newer = { ...ATTEMPT, timestamp: ATTEMPT.timestamp + 1, isCorrect: false };
+      const mixed = { [newKey]: { attempts: [newer] }, ...progress };
+      const results = resultsPairProgress(mixed);
+      assert.deepStrictEqual(plain(results[newKey].attempts), [ATTEMPT, newer]);
+      assert.deepStrictEqual(plain(mixed[newKey].attempts), [newer]);
+      assert.strictEqual(results[oldKey], undefined);
 
       // The Contrast-level projection resolves the old key through the alias.
       const projection = projectPairProgressToContrasts(progress);

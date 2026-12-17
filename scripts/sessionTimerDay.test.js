@@ -54,6 +54,15 @@ function createStorage() {
 
 function createEnvironment(startMs, storage = createStorage()) {
   const env = { now: startMs, intervals: new Map(), appStateListeners: [], storage };
+  env.focused = true;
+  const navigation = {
+    isFocused: () => env.focused,
+    addListener(event, listener) {
+      assert.equal(event, 'blur');
+      env.blur = listener;
+      return () => { env.blur = undefined; };
+    },
+  };
   const RealDate = Date;
   class FakeDate extends RealDate {
     constructor(...args) {
@@ -70,10 +79,12 @@ function createEnvironment(startMs, storage = createStorage()) {
       path.join(ROOT, 'src', 'components', 'SessionTimer.tsx'),
       env.cache ?? (env.cache = new Map()),
       {
+        'expo-router': { useNavigation: () => navigation },
         'react-native': {
           View: 'View',
           Text: 'Text',
           AppState: {
+            currentState: 'active',
             addEventListener: (_event, listener) => {
               env.appStateListeners.push(listener);
               return {
@@ -119,6 +130,7 @@ async function flush() {
 
 async function mountTimer(env) {
   const SessionTimer = env.load();
+  const { cumulative } = loadTsModule(path.join(ROOT, 'src/storage/practiceTime.ts'), env.cache);
   const timerRef = { current: null };
   let root;
   await TestRenderer.act(async () => {
@@ -126,6 +138,11 @@ async function mountTimer(env) {
   });
   await flush();
   const view = {
+    snapshot: cumulative.snapshot,
+    async blur() {
+      env.focused = false;
+      await TestRenderer.act(async () => env.blur());
+    },
     displayedSeconds() {
       const text = root.root
         .findAllByType('Text')
@@ -173,6 +190,172 @@ module.exports = (async () => {
     assert.strictEqual(at.getUTCDate(), 29);
   });
 
+  await runTest('only focused foreground practice actions open a counting window', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 29, 10));
+    const timer = await mountTimer(env);
+    await timer.tick(20);
+    assert.equal(timer.displayedSeconds(), 0);
+    timer.poke();
+    await timer.tick(14);
+    assert.equal(env.storage.cumulative(), 0);
+    await timer.tick(1);
+    assert.equal(env.storage.cumulative(), 15);
+    env.storage.holdWrites = true;
+    await timer.tick(4);
+    await timer.blur();
+    assert.equal(timer.snapshot().seconds, 19);
+    assert.equal(env.storage.cumulative(), 15);
+    env.storage.holdWrites = false;
+    env.storage.releaseWrites();
+    await flush();
+    assert.equal(env.storage.cumulative(), 19);
+    timer.poke();
+    await timer.tick(6);
+    env.focused = true;
+    await timer.tick(6);
+    assert.equal(timer.displayedSeconds(), 19);
+    timer.poke();
+    await timer.tick(3);
+    await timer.appState('inactive');
+    timer.poke();
+    await timer.tick(5);
+    await timer.appState('active');
+    await timer.tick(4);
+    assert.equal(timer.displayedSeconds(), 22);
+    await timer.unmount();
+    assert.equal(env.storage.cumulative(), 22);
+    assert.equal(env.storage.daily().seconds, 22);
+  });
+
+  await runTest('a missing total uses valid retained attempts across languages once', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 29, 10));
+    const attempt = { timestamp: 1, durationMin: 0.5, isCorrect: false };
+    const history = JSON.stringify({
+      'idioma español__iVsI__sheep_ship': { attempts: [null, attempt] },
+      'Español__iVsI__sheep_ship': { attempts: [attempt] },
+      '日本語__rL__rake_lake': { attempts: [attempt] },
+    });
+    env.storage.values.set('@pairProgress_v2', history);
+    const timer = await mountTimer(env);
+    assert.equal(timer.snapshot().seconds, 90);
+    assert.equal(timer.snapshot().estimated, true);
+    timer.poke();
+    await timer.tick(6);
+    await timer.unmount();
+    assert.equal(env.storage.values.get('@pairProgress_v2'), history);
+    const restarted = await mountTimer(createEnvironment(env.now, env.storage));
+    assert.equal(restarted.snapshot().seconds, 96);
+    assert.equal(restarted.snapshot().estimated, true);
+    await restarted.unmount();
+  });
+
+  await runTest('unmarked legacy totals remain authoritative but are labeled estimated', async () => {
+    for (const seconds of [0, 7200]) {
+      const env = createEnvironment(bangkok(2026, 9, 29, 10));
+      env.storage.values.set('@sessionTimerCumulative', String(seconds));
+      env.storage.values.set('@pairProgress_v2', JSON.stringify({
+        a: { attempts: [{ timestamp: 1, durationMin: 1, isCorrect: true }] },
+      }));
+      const timer = await mountTimer(env);
+      assert.equal(timer.snapshot().seconds, seconds);
+      assert.equal(timer.snapshot().estimated, true);
+      await timer.unmount();
+    }
+  });
+
+  await runTest('zero-duration history stays estimated after new practice and restart', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 29, 10));
+    env.storage.values.set('@pairProgress_v2', JSON.stringify({
+      a: { attempts: [{ timestamp: 1, durationMin: 0, isCorrect: true }] },
+    }));
+    const timer = await mountTimer(env);
+    assert.equal(timer.snapshot().seconds, 0);
+    assert.equal(timer.snapshot().estimated, true);
+    timer.poke();
+    await timer.tick(6);
+    await timer.unmount();
+    const restarted = await mountTimer(createEnvironment(env.now, env.storage));
+    assert.equal(restarted.snapshot().seconds, 6);
+    assert.equal(restarted.snapshot().estimated, true);
+    await restarted.unmount();
+  });
+
+  await runTest('a timer started with empty history remains measured on restart', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 29, 10));
+    const timer = await mountTimer(env);
+    assert.equal(timer.snapshot().estimated, false);
+    timer.poke();
+    await timer.tick(6);
+    await timer.unmount();
+    const restarted = await mountTimer(createEnvironment(env.now, env.storage));
+    assert.equal(restarted.snapshot().seconds, 6);
+    assert.equal(restarted.snapshot().estimated, false);
+    await restarted.unmount();
+  });
+
+  await runTest('malformed cumulative storage is unavailable and preserved until readable', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 29, 10));
+    env.storage.values.set('@sessionTimerCumulative', '{broken');
+    const timer = await mountTimer(env);
+    assert.equal(timer.snapshot().seconds, undefined);
+    assert.equal(timer.snapshot().failed, true);
+    timer.poke();
+    await timer.tick(15);
+    assert.equal(env.storage.values.get('@sessionTimerCumulative'), '{broken');
+    env.storage.values.set('@sessionTimerCumulative', '600');
+    await timer.blur();
+    assert.equal(timer.snapshot().seconds, 615);
+    assert.equal(timer.snapshot().failed, false);
+    await timer.unmount();
+  });
+
+  await runTest('delayed baseline excludes current practice and retries a lost acknowledgement', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 29, 10));
+    const db = env.storage;
+    const read = db.getItem.bind(db);
+    const write = db.setItem.bind(db);
+    let release;
+    db.getItem = async key => {
+      if (key === '@sessionTimerCumulative') await new Promise(resolve => { release = resolve; });
+      return read(key);
+    };
+    db.setItem = async (key, value) => {
+      await write(key, value);
+      if (key === '@sessionTimerCumulative') throw Error('lost acknowledgement');
+    };
+    const timer = await mountTimer(env);
+    timer.poke();
+    await timer.tick(6);
+    db.values.set('@pairProgress_v2', JSON.stringify({ pair: { attempts: [
+      { timestamp: 1, durationMin: 1, isCorrect: true },
+      { timestamp: env.now, durationMin: 0.1, isCorrect: true },
+    ] } }));
+    await timer.blur();
+    release();
+    await flush();
+    assert.equal(db.cumulative(), 66);
+    assert.equal(timer.snapshot().failed, true);
+    assert.equal(timer.snapshot().seconds, 66);
+    db.getItem = read;
+    db.setItem = write;
+    await timer.unmount();
+    assert.equal(timer.snapshot().failed, false);
+    assert.equal(db.cumulative(), 66);
+  });
+
+  await runTest('unreadable fallback history cannot authorize a zero baseline', async () => {
+    const env = createEnvironment(bangkok(2026, 9, 29, 10));
+    env.storage.values.set('@pairProgress_v2', '{bad');
+    const timer = await mountTimer(env);
+    timer.poke();
+    await timer.tick(15);
+    assert.equal(timer.snapshot().failed, true);
+    assert.equal(timer.snapshot().seconds, undefined);
+    assert.ok(!env.storage.values.has('@sessionTimerCumulative'));
+    assert.equal(env.storage.daily().seconds, 15);
+    await timer.unmount();
+  });
+
   await runTest('normal accumulation is recorded under the local day', async () => {
     const env = createEnvironment(bangkok(2026, 9, 29, 10));
     const timer = await mountTimer(env);
@@ -211,6 +394,7 @@ module.exports = (async () => {
     await timer.appState('background');
     env.now += 60_000; // time in the background is not practice
     await timer.appState('active');
+    timer.poke();
     await timer.tick(5);
     assert.strictEqual(timer.displayedSeconds(), 35);
     env.storage.holdWrites = false;
@@ -280,6 +464,7 @@ module.exports = (async () => {
         return read(k);
       };
       const timer = await mountTimer(env);
+      timer.poke();
       await timer.tick(5);
       await timer.appState('inactive');
       await flush();
@@ -307,6 +492,7 @@ module.exports = (async () => {
       return value;
     };
     const timer = await mountTimer(env);
+    timer.poke();
     await timer.tick(5);
     await timer.appState('inactive');
     await timer.unmount();
@@ -333,6 +519,7 @@ module.exports = (async () => {
           await write(key, value);
         };
         const timer = await mountTimer(env);
+        timer.poke();
         await timer.tick(5);
         await timer.appState('inactive');
         await timer.appState('background');

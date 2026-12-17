@@ -4,6 +4,34 @@ Applies to the active (legacy) storage scheme: mastery in `@mastery_<label>`
 and attempt history in `@pairProgress_v2`. The writers are
 `src/hooks/useContrastPairs.ts` and `src/storage/progressStorage.ts`.
 
+## Native backup exclusions (LP1 and LP2)
+
+Rebuild the native apps from the Expo configuration to apply these protections.
+An over-the-air JavaScript update cannot install them. No learner history is
+moved or rewritten. Local recovery records remain in AsyncStorage.
+
+- Android disables backup in the manifest. The config plugin excludes app
+  data from legacy backup, cloud backup, device transfer and cross-platform
+  transfer.
+- iOS explicitly enables AsyncStorage's exclusion flag. A launch and
+  foreground subscriber checks existing current and historical folders and
+  sets the Foundation exclusion attribute in place. Failure logs a generic
+  warning and retries on foreground. Existing history remains accessible.
+  Existing experimental database directories are also excluded in place.
+  The app does not create or open a per-pair ledger.
+
+Backup exclusions cannot recall prior backups. Older binaries can re-enable
+backup on rollback. Platform handling, device transfers and backups made
+outside the app's control require separate verification. These safeguards do
+not encrypt learner history. Device loss or app removal can permanently
+remove progress.
+
+Before release, verify the packaged manifest, both Android rule files, the
+compiled Info.plist and the actual directory flags. Upgrade over synthetic
+history, including recovery keys, and compare original bytes. Exercise backup,
+restore and device transfer with synthetic data only. Verify no learner data
+appears on the destination and that the source still reads correctly.
+
 ## While the app is running
 
 - A mutation is `pending` from the moment it is made until storage

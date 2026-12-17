@@ -43,15 +43,11 @@ function buildLocalizedUi(language) {
   const t = (key) => translate(language, key);
   return {
     results: [
-      formatTranslation(t(tKeys.practicedTime), {
-        minutes: '0.7',
-        unit: t(tKeys.min),
-      }),
+      t(tKeys.allTimePractice),
       t(tKeys.notPracticedYet),
-      formatTranslation(t(tKeys.correctOfWeighted), {
+      formatTranslation(t(tKeys.recentCorrectCount), {
         correct: 1,
         total: 1,
-        accuracy: '100.0',
       }),
       formatTranslation(t(tKeys.levelProgress), { level: 1, total: 6 }),
     ],
@@ -63,6 +59,16 @@ function buildLocalizedUi(language) {
     ],
   };
 }
+
+runTest('all-time practice durations use localized units and omit empty parts', () => {
+  const { formatPracticeTime } = loadTsModule(path.join(projectRoot, 'utils/formatPracticeTime.ts'));
+  const english = key => englishTranslations[key];
+  for (const [seconds, expected] of [
+    [0, '0 sec'], [42, '42 sec'], [60, '1 min'], [65, '1 min 5 sec'],
+    [3600, '1 hr'], [5420, '1 hr 30 min'], [360000, '100 hr'],
+  ]) assert.strictEqual(formatPracticeTime(seconds, english), expected);
+  assert.strictEqual(formatPracticeTime(65, key => translate('ภาษาไทย', key)), '1 นาที 5 วินาที');
+});
 
 runTest('Thai results and practice metadata contain no English UI labels', () => {
   const ui = buildLocalizedUi('ภาษาไทย');
@@ -85,9 +91,9 @@ runTest('Thai results and practice metadata contain no English UI labels', () =>
   }
 
   assert.deepStrictEqual(ui.results, [
-    'ฝึกไปแล้ว 0.7 นาที',
+    'เวลาฝึกฝนทั้งหมด',
     'ยังไม่ได้ฝึก',
-    'ถูก 1 จาก 1 ข้อ · ความแม่นยำถ่วงน้ำหนัก 100.0%',
+    'ความแม่นยำล่าสุด · ถูก 1 จาก 1 ข้อ',
     'ระดับ 1 จาก 6',
   ]);
   assert.deepStrictEqual(ui.detail, [
@@ -100,10 +106,14 @@ runTest('Thai results and practice metadata contain no English UI labels', () =>
 
 runTest('every non-English locale resolves complete results and practice UI', () => {
   const migratedKeys = [
-    tKeys.practicedTime,
+    tKeys.allTimePractice,
+    tKeys.estimatedPractice,
+    tKeys.timeUnavailable,
+    tKeys.hr,
+    tKeys.sec,
     tKeys.min,
     tKeys.notPracticedYet,
-    tKeys.correctOfWeighted,
+    tKeys.recentCorrectCount,
     tKeys.levelProgress,
     tKeys.practiceExamples,
     tKeys.availableNow,
@@ -167,9 +177,9 @@ runTest('practice suggestion placeholders preserve the approved English semantic
 runTest('English UI preserves the migrated metadata copy', () => {
   const ui = buildLocalizedUi('English');
   assert.deepStrictEqual(ui.results, [
-    'Practiced 0.7 min',
+    'All-time practice',
     'Not practiced yet',
-    '1 of 1 correct · weighted 100.0%',
+    'Recent accuracy · 1 of 1 correct',
     'Level 1 of 6',
   ]);
   assert.deepStrictEqual(ui.detail, [
@@ -250,8 +260,8 @@ runTest('missing template values stay visible in development and safe in product
 
 runTest('production components use localization keys for migrated UI states', () => {
   const contracts = [
-    ['app/(tabs)/results.tsx', ['tKeys.practicedTime']],
-    ['src/components/PairItem.tsx', ['tKeys.notPracticedYet', 'tKeys.correctOfWeighted']],
+    ['app/(tabs)/results.tsx', ['tKeys.allTimePractice', 'tKeys.estimatedPractice', 'tKeys.timeUnavailable']],
+    ['src/components/PairItem.tsx', ['tKeys.notPracticedYet', 'tKeys.recentCorrectCount']],
     ['src/components/LevelIndicator.tsx', ['tKeys.levelProgress', 'tKeys.levelCompact']],
     [
       'src/components/practice/ContrastDetailsModal.tsx',

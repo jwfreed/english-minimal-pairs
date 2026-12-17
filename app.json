@@ -12,10 +12,12 @@
       "supportsTablet": true,
       "bundleIdentifier": "com.jfreed.englishminimalpairs",
       "infoPlist": {
+        "RCTAsyncStorageExcludeFromBackup": true,
         "ITSAppUsesNonExemptEncryption": false
       }
     },
     "android": {
+      "allowBackup": false,
       "versionCode": 58,
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/adaptive-icon.png",
@@ -54,6 +56,7 @@
       "expo-font",
       "expo-web-browser",
       "./plugins/withAudioSession.js",
+      "./plugins/withLocalOnlyStorage.js",
       "expo-video",
       "expo-localization",
       [

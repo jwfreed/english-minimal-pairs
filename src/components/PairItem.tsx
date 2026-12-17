@@ -2,10 +2,8 @@ import React, { useMemo } from 'react';
 import { View, Text } from 'react-native';
 import AccuracyTimeChart from './AccuracyTimeChart';
 import {
-  getWeightedAccuracy,
   getAccuracyAndTimeOverTime,
   estimateActivePracticeTime,
-  validPairAttempts,
   PairStats,
 } from '@/src/storage/progressStorage';
 import { tKeys, TranslationKey } from '@/src/constants/translationKeys';
@@ -32,56 +30,26 @@ interface Props {
 
 const PairItem: React.FC<Props> = React.memo(
   ({ item, stats, translate, themeColors, styles }) => {
-    // Malformed stored entries are never counted (see validPairAttempts).
-    const attempts = useMemo(() => validPairAttempts(stats.attempts), [stats.attempts]);
-
-    // Compute averages and trend data
-    const {
-      rawAvg,
-      weightedAvg,
-      trendData,
-      displayPracticeMin,
-      correctCount,
-    } = useMemo(() => {
-      const total = attempts.length;
-      const correctCount = attempts.filter((a) => a.isCorrect).length;
-      const rawAvgValue = total > 0 ? (correctCount / total) * 100 : 0;
-
-      const weightedAvgValue = getWeightedAccuracy(attempts) * 100;
-      const trend = getAccuracyAndTimeOverTime(attempts);
-
-      const totalMs = estimateActivePracticeTime(attempts);
-      const rawMin = totalMs / 60000;
-      const cappedMin = Math.min(rawMin, MAX_PRACTICE_MIN);
-
-      return {
-        rawAvg: rawAvgValue,
-        weightedAvg: weightedAvgValue,
-        trendData: trend,
-        displayPracticeMin: cappedMin,
-        correctCount,
-      };
-    }, [attempts]);
-
+    const trendData = useMemo(() => getAccuracyAndTimeOverTime(stats.attempts), [stats.attempts]);
+    const recent = trendData[trendData.length - 1];
+    const displayPracticeMin = useMemo(
+      () => Math.min(estimateActivePracticeTime(stats.attempts) / 60000, MAX_PRACTICE_MIN),
+      [stats.attempts]
+    );
     const percentFilled = displayPracticeMin / MAX_PRACTICE_MIN;
 
     return (
       <View style={styles.pairItemContainer}>
         <View style={styles.pairItemHeadingRow}>
           <Text style={styles.pairItemTitle}>{`${item.word1} · ${item.word2}`}</Text>
-          {attempts.length > 0 && (
-            <Text
-              style={[
-                styles.pairItemAccuracy,
-                { color: rawAvg >= 70 ? themeColors.success : themeColors.primaryText },
-              ]}
-            >
-              {rawAvg.toFixed(1)}%
+          {recent && (
+            <Text style={[styles.pairItemAccuracy, { color: themeColors.primaryText }]}>
+              {Math.round(recent.accuracy * 100)}%
             </Text>
           )}
         </View>
 
-        {attempts.length === 0 ? (
+        {!recent ? (
           <View style={styles.unpracticedRow}>
             <Text style={styles.unpracticedText}>{translate(tKeys.notPracticedYet)}</Text>
             <Text style={styles.unpracticedText}>—</Text>
@@ -89,13 +57,12 @@ const PairItem: React.FC<Props> = React.memo(
         ) : (
           <>
             <Text style={styles.pairItemStatsText}>
-              {formatTranslation(translate(tKeys.correctOfWeighted), {
-                correct: correctCount,
-                total: attempts.length,
-                accuracy: weightedAvg.toFixed(1),
+              {formatTranslation(translate(tKeys.recentCorrectCount), {
+                correct: recent.correct,
+                total: recent.total,
               })}
             </Text>
-            {trendData.length > 0 && <AccuracyTimeChart practiceData={trendData} />}
+            {trendData.length >= 5 && <AccuracyTimeChart practiceData={trendData} />}
             <View style={styles.pairTimeRow}>
               <View style={styles.progressBarOuter}>
                 <View

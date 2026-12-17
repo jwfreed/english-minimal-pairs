@@ -12,11 +12,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Replay the pinned historical pair-progress writers in the rollback tests.
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # node:sqlite drives the on-disk ledger tests without a native test dependency.
+          node-version: '22.21.0'
           cache: npm
 
       - name: Install Dependencies
@@ -57,6 +61,9 @@ jobs:
 
       - name: Verify Expo Speech Patch Provenance
         run: npm run verify:expo-speech-patch
+
+      - name: Verify local storage directory exclusions
+        run: node scripts/learnerDirectories.test.js
 
       - name: Run Expo Speech Native Swift Tests
         run: npm run test:expo-speech-native

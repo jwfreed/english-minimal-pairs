@@ -27,3 +27,7 @@ The repo contract is AGENTS.md (Decision 015 phase authority; never advance
 
 ## Off-limits without Jon
 - `CONTRAST_MASTERY_ROLLOUT_STATE` (in `src/config/featureFlags.ts`), EAS credentials, signing, store accounts, payment config
+
+## Local rule files (auto-loaded by Claude; Codex: read the one for the folder you touch)
+- `src/storage/AGENTS.md` — persistence rules (load before any storage change)
+- `src/constants/minimalPairs/AGENTS.md` — pair IDs, released-pairs registry, IPA rules
